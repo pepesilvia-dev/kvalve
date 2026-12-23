@@ -2,6 +2,108 @@
 
 A local pre-flight data compiler, packaged as an MCP server. It cleans and profiles datasets on local CPU so that outer agents never pull raw data into their context window. See [CLAUDE.md](CLAUDE.md) for the architecture.
 
+It exposes two tools: `inspect_dataset` (a bounded peek at any file or directory) and `batch_compile` (clean, pack, fan out to parallel single-turn workers behind a KV-cache warm-up request, and merge the JSON replies).
+
+## Install
+
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.12+.
+
+```bash
+git clone <this repository> ai-compiler
+cd ai-compiler
+uv sync
+uv run pytest -q
+```
+
+In the blocks below, replace `/absolute/path/to/ai-compiler` with the directory you cloned into. MCP clients do not expand `~` in `args`.
+
+### (a) Claude Code subscription
+
+Workers run as headless `claude -p` processes on your Claude Code login: no API key. Put this in `.mcp.json` in your project, or register it with `claude mcp add ai-compiler -- uv run --directory /absolute/path/to/ai-compiler ai-compiler`.
+
+```json
+{
+  "mcpServers": {
+    "ai-compiler": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--directory", "/absolute/path/to/ai-compiler", "ai-compiler"],
+      "env": { "WORKER_MODEL": "haiku" }
+    }
+  }
+}
+```
+
+### (b) Codex CLI subscription
+
+Workers run as headless `codex exec` processes on your Codex login (`codex login`): no API key. Without `WORKER_PROVIDER`, Codex is picked automatically only when no `claude` binary is found; the block below forces it.
+
+```json
+{
+  "mcpServers": {
+    "ai-compiler": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--directory", "/absolute/path/to/ai-compiler", "ai-compiler"],
+      "env": { "WORKER_PROVIDER": "codex-cli" }
+    }
+  }
+}
+```
+
+When Codex is also the outer agent, register the server in `~/.codex/config.toml` instead:
+
+```toml
+[mcp_servers.ai-compiler]
+command = "uv"
+args = ["run", "--directory", "/absolute/path/to/ai-compiler", "ai-compiler"]
+env = { WORKER_PROVIDER = "codex-cli" }
+```
+
+Codex workers start with `--ignore-user-config`, so they never load this server (or any other MCP server) themselves.
+
+### (c) API key: Anthropic, OpenAI, OpenRouter, LiteLLM, Cursor
+
+Workers call the API directly over HTTP. Claude Code expands `${VAR}` in `.mcp.json`, so the key stays in your shell environment instead of the file:
+
+```json
+{
+  "mcpServers": {
+    "ai-compiler": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--directory", "/absolute/path/to/ai-compiler", "ai-compiler"],
+      "env": {
+        "WORKER_API_KEY": "${ANTHROPIC_API_KEY}",
+        "WORKER_MODEL": "claude-haiku-5-5"
+      }
+    }
+  }
+}
+```
+
+For other endpoints, swap the `env` object:
+
+| Endpoint | `env` |
+|---|---|
+| OpenAI | `{"WORKER_API_KEY": "${OPENAI_API_KEY}", "WORKER_MODEL": "<model id>"}` |
+| OpenRouter | `{"WORKER_BASE_URL": "https://openrouter.ai/api/v1", "WORKER_API_KEY": "${OPENROUTER_API_KEY}", "WORKER_MODEL": "<model id from openrouter.ai/models>"}` |
+| LiteLLM proxy | `{"WORKER_BASE_URL": "http://localhost:4000/v1", "WORKER_MODEL": "<model_name from your LiteLLM config>"}` (add `WORKER_API_KEY` if the proxy has a master key) |
+
+**Cursor** reads the same `mcpServers` block from `~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project). Put the key in the user-level file, which lives outside any repository, rather than in a project file you might commit.
+
+## Benchmark
+
+Three benchmark datasets, measured with this repository's own cleaner and packer (tiktoken `o200k_base` counts; timings on one WSL2 machine). "Reply" is what the outer agent receives from `inspect_dataset` instead of the raw file.
+
+| Dataset | Size | Raw tokens | Cleaned tokens | Slices | `inspect_dataset` reply | Local clean + pack | `batch_compile` (subscription, `haiku`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 300 emails (Enron corpus, JSON) | 312 KB | 95,784 | 85,018 (−11%) | 25 | 268 tokens (357× smaller) | 0.04 s | 25 of 25 slices merged |
+| 150 GitHub issues (messy JSON) | 372 KB | 108,467 | 101,852 (−6%) | 12 | 280 tokens (387× smaller) | 0.04 s | 12 of 12 slices merged |
+| Production incident log | 348 KB | 125,604 | 125,597 (0%) | 7 | 252 tokens (498× smaller) | 0.12 s | not run |
+
+Each `batch_compile` run prints its own measured token, cache-read, duration and cost figures in the telemetry footer (see below).
+
 ## Status
 
 - [x] Step 1: project skeleton + `inspect_dataset`
@@ -9,6 +111,7 @@ A local pre-flight data compiler, packaged as an MCP server. It cleans and profi
 - [x] Step 3: `batch_compile` (warm-up barrier + async fan-out)
 - [x] Step 4: harness integration (MCP registration + `PreToolUse` read guard)
 - [x] Step 5: subscription mode runs through headless `claude` workers (unified `claude-cli` adapter)
+- [x] Step 6: `codex-cli` subscription fallback and `WORKER_PROVIDER` auto-detection
 
 ## `inspect_dataset(path)`
 
@@ -43,15 +146,19 @@ The execution mode is chosen from the environment on every call:
 
 | Variable | Effect |
 |---|---|
+| `WORKER_PROVIDER` | `auto` (default), `anthropic`, `openai`, `claude-cli` or `codex-cli`. `auto` picks API mode when `WORKER_API_KEY` or `WORKER_BASE_URL` is set; otherwise `claude-cli` if the `claude` binary is found, else `codex-cli` if `codex` is on `PATH`. `anthropic`/`openai` force that API format and need a key or base URL. `claude-cli`/`codex-cli` force that CLI even when API variables are set. |
 | `WORKER_API_KEY` | Turns on **API mode**. A key starting `sk-ant-` selects Anthropic (`https://api.anthropic.com`); any other key selects OpenAI (`https://api.openai.com/v1`). |
 | `WORKER_BASE_URL` | Turns on **API mode** against this endpoint. A host containing `anthropic` uses the Messages API; anything else is treated as OpenAI-compatible. Without `WORKER_API_KEY`, it authenticates with `sk-local`. |
-| `WORKER_MODEL` | Worker model. Defaults to `claude-opus-5-5` on Anthropic and to `haiku` in subscription mode. Required for OpenAI-compatible endpoints. |
-| `WORKER_PROVIDER` | Optional `anthropic` or `openai`, to override auto-detection. |
+| `WORKER_MODEL` | Worker model. Defaults to `claude-opus-5-5` on Anthropic, `haiku` for `claude-cli` and the CLI's own default for `codex-cli`. Required for OpenAI-compatible endpoints. |
 | `WORKER_CONCURRENCY` | Requests 2..N in flight at once. Defaults to 8 in API mode and 4 in subscription mode. |
-| `CLAUDE_CLI_PATH` | Subscription mode only: the `claude` binary to run. When unset, the server looks on `PATH`, then takes the newest `~/.vscode-server/extensions/anthropic.claude-code-*/resources/native-binary/claude`. |
+| `CLAUDE_CLI_PATH` | The `claude` binary to run. When unset, the server looks on `PATH`, then takes the newest `~/.vscode-server/extensions/anthropic.claude-code-*/resources/native-binary/claude`. |
+| `CODEX_CLI_PATH` | The `codex` binary to run. When unset, the server looks on `PATH`. |
+
+A path variable that is set but does not point to an executable is reported as an error. It is never skipped in favour of the other CLI.
 
 - **API mode:** the prefix is serialized canonically and hashed with SHA-256. Request 1 runs alone to warm the KV cache; requests 2..N then run concurrently, with exponential backoff on 429, 5xx and transport errors. The prefix carries `cache_control` on Anthropic and a `prompt_cache_key` derived from its hash on OpenAI-compatible endpoints. If request 1 fails, the batch is aborted. Failures in requests 2..N are listed under `failed`. On `api.anthropic.com`, supported models also send server-side refusal fallbacks (`fallbacks: "default"`). Workers get one turn and no tools.
-- **Subscription mode** (neither `WORKER_API_KEY` nor `WORKER_BASE_URL` set): the same warm-up barrier and fan-out, run through headless Claude Code on the CLI's own login. Each request is one `claude -p` process with no tools, no MCP servers, no settings and no saved session. The prefix is written once per wave to an owner-only temporary file and passed as the system prompt (`--system-prompt-file`); the suffix goes in on stdin; the temporary directory is deleted when the wave ends. The call returns the same merged payload as API mode, with `"execution":"subscription"` and `"provider":"claude-cli"`, so the outer agent has no chunks to read and no subagents to start. From 4 chunks on, a 2-line telemetry footer follows the JSON after a blank line: measured input, cache-read and output tokens, then the run shape, duration and the CLI's list-price cost estimate. The CLI retries API errors itself, so a failed worker is not retried again; it is listed under `failed`. If request 1 fails, the batch is aborted.
+- **Subscription mode, `claude-cli`** (the default when neither `WORKER_API_KEY` nor `WORKER_BASE_URL` is set and `claude` is found): the same warm-up barrier and fan-out, run through headless Claude Code on the CLI's own login. Each request is one `claude -p` process with no tools, no MCP servers, no settings and no saved session. The prefix is written once per wave to an owner-only temporary file and passed as the system prompt (`--system-prompt-file`); the suffix goes in on stdin; the temporary directory is deleted when the wave ends. The call returns the same merged payload as API mode, with `"execution":"subscription"` and `"provider":"claude-cli"`, so the outer agent has no chunks to read and no subagents to start. From 4 chunks on, a 2-line telemetry footer follows the JSON after a blank line: measured input, cache-read and output tokens, then the run shape, duration and the CLI's list-price cost estimate. The CLI retries API errors itself, so a failed worker is not retried again; it is listed under `failed`. If request 1 fails, the batch is aborted.
+- **Subscription mode, `codex-cli`**: the same barrier and payload (`"provider":"codex-cli"`), one `codex exec --json -` process per request on the Codex CLI's own login. Each worker runs with `--ephemeral --skip-git-repo-check --ignore-user-config --sandbox read-only`, with the shell, image and web-search tools switched off, in a private temporary directory that is deleted when the wave ends. `codex exec` cannot replace its own instructions for one run, so the shared prefix leads the stdin prompt, byte for byte, followed by the suffix, so OpenAI's automatic prefix caching can serve that shared start of the prompt from cache for requests 2..N. The footer reports Codex's measured input, cached and output tokens, and no cost estimate, since the CLI reports none.
 
 ### Writing results to disk (`output_path`)
 
@@ -76,7 +183,7 @@ Logs on stderr contain only hashes, token counts and cache telemetry. Providers 
 
 ```bash
 uv sync
-uv run pytest            # tests
+uv run pytest            # tests (no network: the HTTP layer and both CLIs are mocked)
 uv run ai-compiler       # MCP server over stdio
 ```
 

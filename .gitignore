@@ -9,3 +9,13 @@ wheels/
 # Virtual environments
 .venv
 .ai_compiler/
+
+# Local data, secrets and tool caches
+.env
+.env.*
+.claude/settings.local.json
+.pytest_cache/
+.ruff_cache/
+*.tmp
+*.swp
+.DS_Store
