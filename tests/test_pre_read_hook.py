@@ -3,11 +3,14 @@
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+from conftest import set_home
 
 ROOT = Path(__file__).resolve().parent.parent
 HOOK = ROOT / "src" / "kvalve" / "hook.py"
@@ -62,7 +65,7 @@ def test_extension_match_is_case_insensitive(tmp_path):
 def test_code_and_config_files_are_untouched(tmp_path, ext):
     f = make(tmp_path / f"big{ext}", BIG * 10)
     assert read(f, tmp_path) is None
-    assert bash(f"cat {f}", tmp_path) is None
+    assert bash(f"cat {shlex.quote(str(f))}", tmp_path) is None
 
 
 def test_threshold_is_strictly_over_25600_bytes(tmp_path):
@@ -73,7 +76,7 @@ def test_threshold_is_strictly_over_25600_bytes(tmp_path):
 
 def test_missing_file_falls_through(tmp_path):
     assert read(tmp_path / "missing.json", tmp_path) is None
-    assert bash(f"cat {tmp_path / 'missing.json'}", tmp_path) is None
+    assert bash(f"cat {shlex.quote(str(tmp_path / 'missing.json'))}", tmp_path) is None
 
 
 def test_directory_falls_through(tmp_path):
@@ -106,7 +109,7 @@ def test_spilled_tool_results_stay_readable(tmp_path, monkeypatch):
     session = tmp_path / ".claude" / "projects" / "-home-me-proj" / "0a1b-session"
     spilled = make(session / "tool-results" / "abc123.txt", BIG)
     assert read(spilled, tmp_path) is None
-    assert bash(f"cat {spilled}", tmp_path) is None
+    assert bash(f"cat {shlex.quote(str(spilled))}", tmp_path) is None
     # Only the tool-results directory is exempt, and only under the Claude config directory.
     assert_denied(read(make(session / "notes.txt", BIG), tmp_path))
     assert_denied(read(make(tmp_path / "tool-results" / "abc123.txt", BIG), tmp_path))
@@ -114,7 +117,7 @@ def test_spilled_tool_results_stay_readable(tmp_path, monkeypatch):
 
 def test_tool_results_default_to_the_home_claude_directory(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
+    set_home(monkeypatch, tmp_path)
     spilled = make(tmp_path / ".claude" / "projects" / "p" / "s" / "tool-results" / "out.txt", BIG)
     assert read(spilled, tmp_path) is None
 
@@ -200,7 +203,7 @@ DISABLE_VARS = ("KVALVE_DISABLED", "AI_COMPILER_DISABLED")
 def run_hook(stdin: str, **env: str) -> subprocess.CompletedProcess:
     environ = {k: v for k, v in os.environ.items() if k not in DISABLE_VARS} | env
     return subprocess.run(
-        [sys.executable, str(HOOK)], input=stdin, capture_output=True, text=True, timeout=30, env=environ
+        [sys.executable, str(HOOK)], input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=30, env=environ
     )
 
 
@@ -246,7 +249,7 @@ def test_process_fails_open(stdin):
 def test_hook_is_stdlib_only():
     imports = {
         line.split()[1].split(".")[0]
-        for line in HOOK.read_text().splitlines()
+        for line in HOOK.read_text(encoding="utf-8").splitlines()
         if line.startswith(("import ", "from "))
     }
     assert imports <= set(sys.stdlib_module_names) | {"__future__"}
@@ -256,12 +259,12 @@ def test_hook_is_stdlib_only():
 
 
 def test_settings_register_hook_and_server():
-    settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
+    settings = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
     (entry,) = settings["hooks"]["PreToolUse"]
     assert set(entry["matcher"].split("|")) == {"Read", "Bash"}
     (command,) = entry["hooks"]
     assert command["type"] == "command" and "src/kvalve/hook.py" in command["command"]
     assert "kvalve" in settings["enabledMcpjsonServers"]
 
-    server = json.loads((ROOT / ".mcp.json").read_text())["mcpServers"]["kvalve"]
+    server = json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["kvalve"]
     assert [server["command"], *server["args"]] == ["uv", "run", "kvalve"]

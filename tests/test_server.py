@@ -67,7 +67,7 @@ async def test_batch_compile_output_path_end_to_end(monkeypatch, fake_claude, tm
     assert not result.is_error
     confirmation = json.loads(result.content[0].text.split("\n\n")[0])
     assert confirmation["output_path"] == str(target) and confirmation["record_count"] == 3
-    assert json.loads(target.read_text())["mode"] == "broadcast"
+    assert json.loads(target.read_text(encoding="utf-8"))["mode"] == "broadcast"
 
 
 def test_console_scripts_resolve():
@@ -75,7 +75,7 @@ def test_console_scripts_resolve():
     import tomllib
     from pathlib import Path
 
-    project = tomllib.loads((Path(__file__).resolve().parent.parent / "pyproject.toml").read_text())["project"]
+    project = tomllib.loads((Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     scripts = project["scripts"]
     assert set(scripts) == {"kvalve", "kvalve-hook"}
     for target in scripts.values():

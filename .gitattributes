@@ -1,0 +1,3 @@
+# Check out text files with LF on every OS (Windows runners default to core.autocrlf=true),
+# so fixtures hash, size and tokenize identically everywhere.
+* text=auto eol=lf

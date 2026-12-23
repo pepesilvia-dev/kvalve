@@ -20,7 +20,7 @@ from kvalve.batch import (
     plan_batch,
     run_batch,
 )
-from conftest import FIXTURES, make_orders, write_csv
+from conftest import FIXTURES, POSIX_MODES, make_orders, set_home, write_csv
 
 WORKER_ENV = (
     "WORKER_API_KEY",
@@ -451,9 +451,9 @@ async def test_output_path_writes_the_payload_0600_and_returns_a_confirmation(su
 
     body, footer = out.split("\n\n")
     confirmation = json.loads(body)
-    payload = json.loads(target.read_text())
+    payload = json.loads(target.read_text(encoding="utf-8"))
     n = payload["chunks"]
-    assert mode_of(target) == 0o600
+    assert mode_of(target) == 0o600 or not POSIX_MODES
     assert payload["mode"] == "mapreduce" and payload["result"] == {"seen": list(range(1, n + 1))}
     assert "telemetry" in payload  # the file holds the whole payload, as returned without output_path
     assert confirmation == {
@@ -490,20 +490,21 @@ async def test_output_path_footer_comes_in_api_mode_and_below_four_chunks(tmp_pa
     assert len(confirmation["sample"]) == 2 and first["prompt"] == 1
     assert len(first["row"]) == 200 and first["row"].endswith("…")  # clipped, shape kept
     assert first["tags"] == [0, 1, 2, "…+7 more"]
-    assert json.loads(target.read_text())["results"][0]["output"][0]["row"] == "x" * 500  # file is not clipped
+    assert json.loads(target.read_text(encoding="utf-8"))["results"][0]["output"][0]["row"] == "x" * 500  # file is not clipped
     assert len(footer.split("\n")) == 2 and footer.split("\n")[1].startswith("anthropic (claude-opus-5-5): ")
 
 
 async def test_output_path_replaces_an_existing_file_as_0600(subscription, tmp_path):
     target = tmp_path / "result.json"
-    target.write_text("stale")
+    target.write_text("stale", encoding="utf-8", newline="\n")
     target.chmod(0o644)
     old_umask = os.umask(0o000)  # a permissive umask must not widen the mode
     try:
         await run_batch(str(FIXTURES / "customers.csv"), ["task"], output_path=str(target))
     finally:
         os.umask(old_umask)
-    assert mode_of(target) == 0o600 and json.loads(target.read_text())["result"] == {"seen": [1]}
+    assert mode_of(target) == 0o600 or not POSIX_MODES
+    assert json.loads(target.read_text(encoding="utf-8"))["result"] == {"seen": [1]}
 
 
 async def test_output_path_reports_failures_by_count(subscription, big_csv, tmp_path, monkeypatch):
@@ -511,11 +512,11 @@ async def test_output_path_reports_failures_by_count(subscription, big_csv, tmp_
     target = tmp_path / "r.json"
     confirmation = json.loads((await run_batch(str(big_csv), ["task"], output_path=str(target))).split("\n\n")[0])
     assert confirmation["failed"] == 1 and "unparsed" not in confirmation
-    assert json.loads(target.read_text())["failed"][0]["chunk"] == 3
+    assert json.loads(target.read_text(encoding="utf-8"))["failed"][0]["chunk"] == 3
 
 
 async def test_output_path_expands_the_home_directory(subscription, tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
+    set_home(monkeypatch, tmp_path)
     out = await run_batch(str(FIXTURES / "customers.csv"), ["task"], output_path="~/runs/r.json")
     assert json.loads(out.split("\n\n")[0])["output_path"] == str(tmp_path / "runs" / "r.json")
     assert (tmp_path / "runs" / "r.json").is_file()
@@ -531,7 +532,7 @@ async def test_output_path_expands_the_home_directory(subscription, tmp_path, mo
     ],
 )
 async def test_bad_output_paths_are_refused_before_any_worker_runs(subscription, big_csv, tmp_path, make_target, message):
-    (tmp_path / "a-file").write_text("not a directory")
+    (tmp_path / "a-file").write_text("not a directory", encoding="utf-8", newline="\n")
     before = big_csv.read_bytes()
     with pytest.raises(BatchError, match=message):
         await run_batch(str(big_csv), ["task"], output_path=make_target(tmp_path, big_csv))

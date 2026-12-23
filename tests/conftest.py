@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -9,6 +10,15 @@ import pytest
 from kvalve import config
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+# Windows has no owner/group/other mode bits (only a read-only flag), so 0600 checks are POSIX-only.
+POSIX_MODES = os.name == "posix"
+
+
+def set_home(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Point ``~`` at ``path``: expanduser reads HOME on POSIX and USERPROFILE on Windows."""
+    monkeypatch.setenv("HOME", str(path))
+    monkeypatch.setenv("USERPROFILE", str(path))
 
 
 @pytest.fixture
@@ -55,7 +65,7 @@ def write_csv(path: Path, rows: list[dict]) -> Path:
 
 
 def write_json(path: Path, value) -> Path:
-    path.write_text(json.dumps(value, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(value, indent=2), encoding="utf-8", newline="\n")
     return path
 
 
@@ -107,7 +117,7 @@ import hashlib, json, os, re, stat, sys
 argv = sys.argv[1:]
 prefix_file = argv[argv.index("--system-prompt-file") + 1]
 prefix = open(prefix_file, encoding="utf-8", newline="").read()
-suffix = sys.stdin.read()
+suffix = sys.stdin.buffer.read().decode("utf-8")
 index = int(re.match(r'<(?:slice|question) index="(\d+)"|item (\d+)', suffix).group(1, 2)[0] or suffix.split()[1])
 record = {{
     "argv": argv,
@@ -119,7 +129,7 @@ record = {{
     "disabled": os.environ.get("KVALVE_DISABLED"),
 }}
 here = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(here, "calls.jsonl"), "a") as f:
+with open(os.path.join(here, "calls.jsonl"), "a", encoding="utf-8") as f:
     f.write(json.dumps(record) + "\n")
 fail = os.environ.get("FAKE_CLAUDE_FAIL", "")
 if fail == "crash" or fail == str(index):
@@ -142,22 +152,33 @@ print(json.dumps({{
 """
 
 
+def write_fake_cli(directory: Path, name: str, source: str) -> str:
+    """Write a Python stand-in for the ``name`` CLI and return the path to launch it by."""
+    script = directory / name
+    script.write_text(source.format(python=sys.executable), encoding="utf-8", newline="\n")
+    if os.name != "nt":
+        script.chmod(0o755)
+        return str(script)
+    # Windows cannot launch a shebang script; CreateProcess runs a .cmd file through cmd.exe.
+    wrapper = directory / f"{name}.cmd"
+    wrapper.write_text(f'@"{sys.executable}" "{script}" %*\r\n@exit /b %ERRORLEVEL%\r\n', encoding="utf-8", newline="")
+    return str(wrapper)
+
+
 @pytest.fixture
 def fake_claude(tmp_path: Path):
     """An executable that behaves like ``claude -p --output-format json``; ``.calls()`` lists its runs."""
     directory = tmp_path / "fake-cli"
     directory.mkdir()
-    script = directory / "claude"
-    script.write_text(FAKE_CLAUDE.format(python=sys.executable), encoding="utf-8")
-    script.chmod(0o755)
+    launcher = write_fake_cli(directory, "claude", FAKE_CLAUDE)
 
     class Fake:
-        path = str(script)
+        path = launcher
 
         @staticmethod
         def calls() -> list[dict]:
             log = directory / "calls.jsonl"
-            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
 
     return Fake
 
@@ -167,7 +188,7 @@ FAKE_CODEX = r"""#!{python}
 import hashlib, json, os, re, sys
 
 argv = sys.argv[1:]
-prompt = sys.stdin.read()
+prompt = sys.stdin.buffer.read().decode("utf-8")
 m = re.search(r'<(?:slice|question) index="(\d+)"', prompt) or re.search(r"item (\d+)", prompt)
 index = int(m.group(1))
 record = {{
@@ -178,7 +199,7 @@ record = {{
     "disabled": os.environ.get("KVALVE_DISABLED"),
 }}
 here = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(here, "calls.jsonl"), "a") as f:
+with open(os.path.join(here, "calls.jsonl"), "a", encoding="utf-8") as f:
     f.write(json.dumps(record) + "\n")
 
 def emit(event):
@@ -208,16 +229,14 @@ def fake_codex(tmp_path: Path):
     """An executable that behaves like ``codex exec --json -``; ``.calls()`` lists its runs."""
     directory = tmp_path / "fake-codex"
     directory.mkdir()
-    script = directory / "codex"
-    script.write_text(FAKE_CODEX.format(python=sys.executable), encoding="utf-8")
-    script.chmod(0o755)
+    launcher = write_fake_cli(directory, "codex", FAKE_CODEX)
 
     class Fake:
-        path = str(script)
+        path = launcher
 
         @staticmethod
         def calls() -> list[dict]:
             log = directory / "calls.jsonl"
-            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
 
     return Fake

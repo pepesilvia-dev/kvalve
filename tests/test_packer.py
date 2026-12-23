@@ -121,7 +121,7 @@ class TestAutoTune:
 
     def test_medium_records(self, tmp_path):
         lines = [json.dumps({"id": i, "summary": words(300, i)}) for i in range(60)]
-        (tmp_path / "events.jsonl").write_text("\n".join(lines))
+        (tmp_path / "events.jsonl").write_text("\n".join(lines), encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path / "events.jsonl")
         assert (result.density, result.slice_tokens, result.max_records_per_slice) == ("medium", 8_000, 25)
         assert_valid(result)
@@ -130,14 +130,14 @@ class TestAutoTune:
 
     def test_long_narrative_documents(self, tmp_path):
         for i in range(3):
-            (tmp_path / f"report_{i}.txt").write_text("\n\n".join(paragraphs(400, 25, seed=i * 1000)))
+            (tmp_path / f"report_{i}.txt").write_text("\n\n".join(paragraphs(400, 25, seed=i * 1000)), encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path)
         assert result.median_record_tokens > 9_000
         assert (result.density, result.slice_tokens, result.max_records_per_slice) == ("long", 18_000, 25)
         assert_valid(result)
 
     def test_empty_dataset(self, tmp_path):
-        (tmp_path / "empty.jsonl").write_text("\n\n")
+        (tmp_path / "empty.jsonl").write_text("\n\n", encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path / "empty.jsonl")
         assert result.slices == [] and result.record_count == 0
         assert result.notes == ["no records after cleaning"]
@@ -253,16 +253,16 @@ class TestJson:
         assert json.loads(result.slices[1].text)["blob"] == words(3_000)
 
     def test_scalar_and_concatenated_values(self, tmp_path):
-        (tmp_path / "scalar.json").write_text('"just a string"')
+        (tmp_path / "scalar.json").write_text('"just a string"', encoding="utf-8", newline="\n")
         assert pack_dataset(tmp_path / "scalar.json").slices[0].text == '"just a string"'
-        (tmp_path / "multi.json").write_text('{"a": 1}\n{"a": 2}\n')
+        (tmp_path / "multi.json").write_text('{"a": 1}\n{"a": 2}\n', encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path / "multi.json")
         assert result.format == "jsonl"
         assert result.notes == ["multi.json: multiple top-level values; split as JSON Lines"]
         assert result.slices[0].text == '{"a":1}\n{"a":2}'
 
     def test_invalid_json_raises(self, tmp_path):
-        (tmp_path / "bad.json").write_text('{"a": [1, 2')
+        (tmp_path / "bad.json").write_text('{"a": [1, 2', encoding="utf-8", newline="\n")
         with pytest.raises(DatasetError, match="invalid JSON"):
             pack_dataset(tmp_path / "bad.json")
 
@@ -272,7 +272,7 @@ class TestJsonl:
         lines = [json.dumps({"i": i, "x": None}) for i in range(40)]
         lines[5] = "{not json"
         lines[9] = ""
-        (tmp_path / "log.jsonl").write_text("\r\n".join(lines) + "\r\n")
+        (tmp_path / "log.jsonl").write_text("\r\n".join(lines) + "\r\n", encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path / "log.jsonl")
         assert_valid(result)
         assert result.notes == ["log.jsonl: skipped 1 invalid JSON line(s)"]
@@ -311,7 +311,7 @@ class TestDelimited:
         assert result.slices[0].text.split("\n")[0] == "customer_id,name,email,plan,monthly_spend"
 
     def test_tsv(self, tmp_path):
-        (tmp_path / "t.tsv").write_text("a\tb\n1\tx y\n2\t\n")
+        (tmp_path / "t.tsv").write_text("a\tb\n1\tx y\n2\t\n", encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path / "t.tsv")
         assert result.format == "tsv"
         assert result.slices[0].text == "a\tb\n1\tx y\n2\t"
@@ -329,7 +329,7 @@ class TestEmail:
 
     def test_long_email_splits_at_paragraphs_and_repeats_headers(self, tmp_path):
         paras = paragraphs(120, 40)
-        (tmp_path / "long.eml").write_text(make_email(1, "".join(f"<p>{p}</p>" for p in paras)))
+        (tmp_path / "long.eml").write_text(make_email(1, "".join(f"<p>{p}</p>" for p in paras)), encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path / "long.eml", slice_tokens=1_500)
         assert_valid(result)
         assert len(result.slices) > 3
@@ -375,7 +375,7 @@ class TestText:
     def test_paragraph_boundaries(self, tmp_path):
         paras = paragraphs(200, 30)
         raw = "\r\n\r\n\r\n".join(paras) + "\n\n\n"
-        (tmp_path / "essay.txt").write_text(raw)
+        (tmp_path / "essay.txt").write_text(raw, encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path / "essay.txt", slice_tokens=1_000)
         assert_valid(result)
         assert "\n\n".join(s.text for s in result.slices) == normalize_text(raw)
@@ -384,7 +384,7 @@ class TestText:
 
     def test_oversized_paragraph_splits_at_lines(self, tmp_path):
         lines = [f"{i:04d} INFO " + words(12, i) for i in range(400)]
-        (tmp_path / "app.log").write_text("\n".join(lines))
+        (tmp_path / "app.log").write_text("\n".join(lines), encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path / "app.log", slice_tokens=1_000)
         assert_valid(result)
         assert len(result.slices) > 3
@@ -393,7 +393,7 @@ class TestText:
 
     def test_line_without_breaks_splits_at_tokens(self, tmp_path):
         text = words(4_000)
-        (tmp_path / "blob.txt").write_text(text)
+        (tmp_path / "blob.txt").write_text(text, encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path / "blob.txt", slice_tokens=1_000)
         assert_valid(result)
         assert len(result.slices) >= 4
@@ -401,14 +401,14 @@ class TestText:
         assert result.slices[0].spans[0].first == "¶1 part 1"
 
     def test_small_document_fits_one_slice(self, tmp_path):
-        (tmp_path / "note.md").write_text("# Title\n\n\n\nBody   text.  \n")
+        (tmp_path / "note.md").write_text("# Title\n\n\n\nBody   text.  \n", encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path / "note.md")
         assert [s.text for s in result.slices] == ["# Title\n\nBody text."]
 
 
 class TestHtml:
     def test_html_document(self, tmp_path):
-        (tmp_path / "page.html").write_text("<html><head><script>x()</script></head><body><h1>Hi</h1><p>There</p></body></html>")
+        (tmp_path / "page.html").write_text("<html><head><script>x()</script></head><body><h1>Hi</h1><p>There</p></body></html>", encoding="utf-8", newline="\n")
         assert [s.text for s in pack_dataset(tmp_path / "page.html").slices] == ["Hi\n\nThere"]
 
 
@@ -422,11 +422,11 @@ class TestDirectory:
         (root / ".hidden").mkdir()
         write_csv(root / "a.csv", make_orders(30))
         write_json(root / "sub" / "b.json", make_orders(5))
-        (root / "sub" / "c.txt").write_text("\n\n".join(paragraphs(3, 10)))
-        (root / "notes.md").write_text("   \n\n")  # cleans to nothing
-        (root / "broken.json").write_text("{oops")
+        (root / "sub" / "c.txt").write_text("\n\n".join(paragraphs(3, 10)), encoding="utf-8", newline="\n")
+        (root / "notes.md").write_text("   \n\n", encoding="utf-8", newline="\n")  # cleans to nothing
+        (root / "broken.json").write_text("{oops", encoding="utf-8", newline="\n")
         (root / "image.bin").write_bytes(b"\x00\x01\x02")
-        (root / ".hidden" / "secret.txt").write_text("nope")
+        (root / ".hidden" / "secret.txt").write_text("nope", encoding="utf-8", newline="\n")
         result = pack_dataset(root)
         assert_valid(result)
         assert result.format == "directory"
@@ -446,8 +446,8 @@ class TestDirectory:
         assert all(s.text.startswith("### ") for s in result.slices)
 
     def test_split_document_is_labelled_continued(self, tmp_path):
-        (tmp_path / "a.txt").write_text("Short note.")
-        (tmp_path / "b.txt").write_text("\n\n".join(paragraphs(100, 30)))
+        (tmp_path / "a.txt").write_text("Short note.", encoding="utf-8", newline="\n")
+        (tmp_path / "b.txt").write_text("\n\n".join(paragraphs(100, 30)), encoding="utf-8", newline="\n")
         result = pack_dataset(tmp_path, slice_tokens=800)
         assert_valid(result)
         assert result.slices[0].text == "### a.txt\nShort note."  # big doc starts a fresh slice
@@ -472,7 +472,7 @@ def test_missing_and_binary_paths(tmp_path):
 
 def test_deterministic_output(tmp_path, fixture_copy):
     root = fixture_copy("orders.json", "customers.csv", "newsletter.eml", "receipt_alternative.eml")
-    (root / "story.txt").write_text("\n\n".join(paragraphs(150, 30)))
+    (root / "story.txt").write_text("\n\n".join(paragraphs(150, 30)), encoding="utf-8", newline="\n")
     first = pack_dataset(root, slice_tokens=900)
     second = pack(split_dataset(root), slice_tokens=900)
     assert [s.text for s in first.slices] == [s.text for s in second.slices]

@@ -23,6 +23,7 @@ from kvalve.dispatcher import (
     run_wave,
     sha256_hex,
 )
+from conftest import POSIX_MODES
 
 ANTHROPIC = Endpoint("anthropic", "https://api.anthropic.com", "claude-opus-5-5", "sk-ant-test")
 OPENAI = Endpoint("openai", "http://localhost:4000/v1", "local-model", "sk-local")
@@ -256,7 +257,7 @@ async def test_logs_never_contain_prompt_or_reply_text(caplog):
 
 def executable(path) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\n")
+    path.write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
     path.chmod(0o755)
     return str(path)
 
@@ -279,13 +280,15 @@ def test_find_claude_cli_prefers_env_then_path_then_newest_vscode_extension(tmp_
     assert find_claude_cli({"HOME": str(tmp_path / "empty"), "PATH": ""}) is None
 
 
-def test_cli_argv_isolates_the_worker():
+def test_cli_argv_isolates_the_worker(tmp_path):
+    prefix_file = str(tmp_path / "prefix.txt")
     cli = ClaudeCli("/opt/claude", model="sonnet")
-    argv = cli.argv("/tmp/w/prefix.txt")
+    argv = cli.argv(prefix_file)
     assert argv[:2] == ["/opt/claude", "-p"]
-    joined = " ".join(a or '""' for a in argv[2:])
+    assert argv[2:4] == ["--system-prompt-file", prefix_file]
+    joined = " ".join(a or '""' for a in argv[4:])
     assert joined == (
-        '--system-prompt-file /tmp/w/prefix.txt --tools "" --strict-mcp-config --no-session-persistence '
+        '--tools "" --strict-mcp-config --no-session-persistence '
         '--setting-sources "" --disable-slash-commands --permission-mode dontAsk --model sonnet --output-format json'
     )
     env = cli.env({"PATH": "/bin"})
@@ -299,7 +302,8 @@ async def test_cli_wave_runs_real_processes_behind_the_barrier_and_cleans_up(fak
     calls = fake_claude.calls()
     assert calls[0]["index"] == 1 and sorted(c["index"] for c in calls) == [1, 2, 3, 4, 5, 6]
     assert {c["prefix_sha256"] for c in calls} == {wave.prefix_sha256}  # byte-identical system prompt
-    assert {c["prefix_mode"] for c in calls} == {0o600}
+    if POSIX_MODES:
+        assert {c["prefix_mode"] for c in calls} == {0o600}
     assert {c["disabled"] for c in calls} == {"1"}
     (prefix_file,) = {c["prefix_file"] for c in calls}  # written once for the whole wave
     workdir = os.path.dirname(prefix_file)
@@ -320,7 +324,8 @@ async def test_cli_barrier_and_concurrency_limit_with_an_injected_runner():
     async def runner(argv, stdin, env, cwd):
         nonlocal in_flight, peak
         i = int(stdin.decode().removeprefix("item "))
-        assert open(argv[argv.index("--system-prompt-file") + 1]).read() == "PREFIX"
+        with open(argv[argv.index("--system-prompt-file") + 1], encoding="utf-8") as f:
+            assert f.read() == "PREFIX"
         events.append(("start", i))
         in_flight += 1
         peak = max(peak, in_flight)
@@ -381,7 +386,7 @@ def test_find_codex_cli_prefers_env_then_path(tmp_path):
     on_path = tmp_path / "bin" / "codex"
     explicit = tmp_path / "my-codex"
     for path in (on_path, explicit):
-        path.write_text("#!/bin/sh\n")
+        path.write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
         path.chmod(0o755)
     assert find_codex_cli({"PATH": str(tmp_path / "bin")}) == str(on_path)
     assert find_codex_cli({"PATH": str(tmp_path / "bin"), "CODEX_CLI_PATH": str(explicit)}) == str(explicit)

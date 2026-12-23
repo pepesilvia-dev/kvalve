@@ -402,7 +402,8 @@ def write_output(target: Path, text: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o600)  # exact, whatever the umask
+            if os.name == "posix":  # Windows has no POSIX mode bits (and no os.fchmod before 3.13)
+                os.fchmod(f.fileno(), 0o600)  # exact, whatever the umask
             f.write(text)
             f.flush()
             os.fsync(f.fileno())

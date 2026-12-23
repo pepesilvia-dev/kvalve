@@ -6,7 +6,7 @@ from kvalve import config
 from kvalve.inspector import inspect_dataset, render
 from kvalve.profilers import DatasetError
 from kvalve.tokens import count_tokens
-from conftest import FIXTURES, make_email, make_orders, make_pdf, write_csv, write_json
+from conftest import FIXTURES, make_email, make_orders, make_pdf, set_home, write_csv, write_json
 
 
 def assert_full(result: dict) -> None:
@@ -48,7 +48,7 @@ class TestSmallFixtures:
         assert third["customer"] == "Alan Turing" and third["tags"] == ["refund"]
 
     def test_json_cleaning_saves_tokens(self):
-        raw = (FIXTURES / "orders.json").read_text()
+        raw = (FIXTURES / "orders.json").read_text(encoding="utf-8")
         assert inspect_dataset(str(FIXTURES / "orders.json"))["tokens"] < count_tokens(raw) * 0.6
 
     def test_csv(self):
@@ -89,7 +89,7 @@ class TestSmallFixtures:
             "\n"
             "Track your order"
         )
-        raw_tokens = count_tokens((FIXTURES / "newsletter.eml").read_text())
+        raw_tokens = count_tokens((FIXTURES / "newsletter.eml").read_text(encoding="utf-8"))
         assert result["tokens"] < raw_tokens * 0.25  # headers, CSS, scripts, base64 all stripped
 
     def test_directory_of_fixtures_is_concatenated(self, fixture_copy):
@@ -107,7 +107,7 @@ class TestSmallFixtures:
 
     def test_tilde_expansion(self, monkeypatch, fixture_copy):
         root = fixture_copy("customers.csv")
-        monkeypatch.setenv("HOME", str(root))
+        set_home(monkeypatch, root)
         assert inspect_dataset("~/customers.csv")["records"] == 4
 
 
@@ -154,7 +154,7 @@ class TestSummaries:
 
     def test_huge_jsonl_is_sampled(self, tmp_path, small_scan_limits):
         path = tmp_path / "events.jsonl"
-        path.write_text("\n".join(json.dumps(r) for r in make_orders(2_000)) + "\n")
+        path.write_text("\n".join(json.dumps(r) for r in make_orders(2_000)) + "\n", encoding="utf-8", newline="\n")
         result = inspect_dataset(str(path))
         assert_summary(result)
         assert result["format"] == "jsonl"
@@ -164,7 +164,7 @@ class TestSummaries:
         columns = [f"extremely_long_descriptive_column_name_number_{i:03d}" for i in range(300)]
         rows = [",".join(columns)] + [",".join(f"value-{r}-{c}-lorem-ipsum" for c in range(300)) for r in range(20)]
         path = tmp_path / "wide.csv"
-        path.write_text("\n".join(rows))
+        path.write_text("\n".join(rows), encoding="utf-8", newline="\n")
         result = inspect_dataset(str(path))
         assert_summary(result)
         assert result["schema"]["…"].startswith("+")  # truncation is marked, not silent
@@ -172,7 +172,7 @@ class TestSummaries:
     def test_long_email_is_summarised(self, tmp_path):
         body = "".join(f"<p>Paragraph {i}: " + "quarterly results were discussed at length. " * 8 + "</p>" for i in range(80))
         path = tmp_path / "long.eml"
-        path.write_text(make_email(1, body))
+        path.write_text(make_email(1, body), encoding="utf-8", newline="\n")
         result = inspect_dataset(str(path))
         assert_summary(result)
         assert result["schema"]["body"] == "html"
@@ -181,7 +181,7 @@ class TestSummaries:
 
     def test_directory_of_many_emails(self, tmp_path):
         for i in range(40):
-            (tmp_path / f"msg{i:03d}.eml").write_text(make_email(i, "<p>" + "Status update for the team. " * 15 + "</p>"))
+            (tmp_path / f"msg{i:03d}.eml").write_text(make_email(i, "<p>" + "Status update for the team. " * 15 + "</p>"), encoding="utf-8", newline="\n")
         (tmp_path / ".DS_Store").write_bytes(b"\x00\x01")
         (tmp_path / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
         result = inspect_dataset(str(tmp_path))
@@ -225,14 +225,14 @@ class TestOtherFormats:
 
     def test_html_file(self, tmp_path):
         path = tmp_path / "page.html"
-        path.write_text("<html><head><title> Docs </title></head><body><nav>Menu</nav><p>Body text</p></body></html>")
+        path.write_text("<html><head><title> Docs </title></head><body><nav>Menu</nav><p>Body text</p></body></html>", encoding="utf-8", newline="\n")
         result = inspect_dataset(str(path))
         assert_full(result)
         assert result["content"] == "Menu\n\nBody text"
 
     def test_text_file(self, tmp_path):
         path = tmp_path / "notes.txt"
-        path.write_text("line one   \r\n\r\n\r\n\r\n  indented​ line\n")
+        path.write_text("line one   \r\n\r\n\r\n\r\n  indented​ line\n", encoding="utf-8", newline="\n")
         result = inspect_dataset(str(path))
         assert_full(result)
         assert result["content"] == "line one\n\n  indented line"
@@ -240,7 +240,7 @@ class TestOtherFormats:
 
     def test_json_file_that_is_really_jsonl(self, tmp_path):
         path = tmp_path / "events.json"
-        path.write_text('{"a": 1}\n{"a": 2, "b": null}\n')
+        path.write_text('{"a": 1}\n{"a": 2, "b": null}\n', encoding="utf-8", newline="\n")
         result = inspect_dataset(str(path))
         assert result["format"] == "jsonl"
         assert result["content"] == '{"a":1}\n{"a":2}'
@@ -248,7 +248,7 @@ class TestOtherFormats:
 
     def test_jsonl_invalid_lines_are_reported(self, tmp_path):
         path = tmp_path / "events.jsonl"
-        path.write_text('{"a": 1}\nnot json\n{"a": 2}\n')
+        path.write_text('{"a": 1}\nnot json\n{"a": 2}\n', encoding="utf-8", newline="\n")
         result = inspect_dataset(str(path))
         assert result["records"] == 2
         assert result["notes"] == ["1 invalid line(s) skipped"]
@@ -270,7 +270,7 @@ class TestErrors:
 
     def test_malformed_json(self, tmp_path):
         path = tmp_path / "bad.json"
-        path.write_text('{"a": [1, 2,')
+        path.write_text('{"a": [1, 2,', encoding="utf-8", newline="\n")
         with pytest.raises(DatasetError, match="invalid JSON"):
             inspect_dataset(str(path))
 

@@ -304,7 +304,9 @@ def _log_result(wave: Wave, r: WorkerResult) -> None:
 
 CLI_PATH_ENV = "CLAUDE_CLI_PATH"
 # The VS Code extension ships the CLI here without putting it on PATH.
-_VSCODE_CLI_GLOB = ".vscode-server/extensions/anthropic.claude-code-*/resources/native-binary/claude"
+_VSCODE_CLI_GLOB = os.path.join(
+    ".vscode-server", "extensions", "anthropic.claude-code-*", "resources", "native-binary", "claude"
+)
 _VSCODE_VERSION = re.compile(r"anthropic\.claude-code-(\d+(?:\.\d+)*)")
 
 
