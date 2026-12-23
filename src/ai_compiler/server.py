@@ -49,14 +49,19 @@ BATCH_DESCRIPTION = (
     f"prompt in 'results'; needs the cleaned data under {config.BROADCAST_MAX_TOKENS:,} tokens). "
     "output_schema (a JSON Schema) fixes the shape of every reply. The workers run inside this "
     "call and it returns the finished, merged results: do not read the dataset or start "
-    "subagents for it afterwards. Chunks that failed are listed under 'failed'."
+    "subagents for it afterwards. Chunks that failed are listed under 'failed'. For large outputs, "
+    "pass output_path: the full JSON goes to that file (owner-only, parent directories created) and "
+    "the call returns only the path, the merged record count, the first 2 records and a telemetry "
+    "footer."
 )
 
 
 @mcp.tool(structured_output=False, description=BATCH_DESCRIPTION)
-async def batch_compile(path: str, prompts: list[str], output_schema: dict | None = None) -> str:
+async def batch_compile(
+    path: str, prompts: list[str], output_schema: dict | None = None, output_path: str | None = None
+) -> str:
     try:
-        return await run_batch(path, prompts, output_schema)
+        return await run_batch(path, prompts, output_schema, output_path)
     except (DatasetError, BatchError) as e:
         raise ToolError(str(e)) from e
 

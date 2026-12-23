@@ -17,12 +17,20 @@ the merged payload:
 - **API mode**: HTTP requests to the configured worker endpoint.
 - **Subscription mode**: headless ``claude -p`` workers on the CLI's own login. From
   ``TELEMETRY_MIN_CHUNKS`` chunks on, a 2-line telemetry footer follows the payload.
+
+With ``output_path``, the payload goes to that file instead (owner-only, 0600, written atomically)
+and the call returns a compact confirmation (path, merged record count, the first 2 records) plus
+the telemetry footer, in either mode and at any chunk count.
 """
 
 import asyncio
+import contextlib
+import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -64,6 +72,13 @@ _BROADCAST_RULES = (
     "The cleaned dataset is below, inside <dataset>. The user message holds one question, inside <question>.",
     "Answer that question from the dataset only.",
 )
+
+# Bounds on the sample records an output_path confirmation carries (shape kept, values clipped).
+_SAMPLE_RECORDS = 2
+_PREVIEW_CHARS = 200
+_PREVIEW_LIST_ITEMS = 3
+_PREVIEW_KEYS = 20
+_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class BatchError(ValueError):
@@ -207,12 +222,16 @@ async def run_batch(
     path: str,
     prompts: list[str],
     output_schema: dict | None = None,
+    output_path: str | None = None,
     *,
     settings: config.WorkerSettings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     cli_runner: CliRunner | None = None,
 ) -> str:
-    """Run ``batch_compile`` end to end and return the exact text handed to the agent."""
+    """Run ``batch_compile`` end to end and return the exact text handed to the agent.
+
+    With ``output_path``, the merged payload is written there and only a confirmation is returned.
+    """
     if settings is None:
         try:
             settings = config.worker_settings()
@@ -235,6 +254,8 @@ async def run_batch(
         prefix_tokens,
         plan.data_tokens,
     )
+    # Checked before the wave, so a bad path costs no worker calls.
+    target = None if output_path is None else prepare_output(output_path, path)
     retry = RetryPolicy(
         max_retries=config.WORKER_MAX_RETRIES,
         base_seconds=config.WORKER_BACKOFF_BASE_SECONDS,
@@ -252,10 +273,25 @@ async def run_batch(
         )
     except WarmupError as e:
         raise BatchError(f"warm-up request failed, fan-out aborted: {str(e).removeprefix('request 1: ')}") from None
-    out = dumps_compact(_payload(plan, settings, endpoint, wave, prefix_tokens))
-    if settings.execution == "subscription" and plan.chunks >= config.TELEMETRY_MIN_CHUNKS:
-        out += "\n\n" + telemetry_footer(plan, settings, wave, prefix_tokens)
-    return out
+    payload = _payload(plan, settings, endpoint, wave, prefix_tokens)
+    footer = telemetry_footer(plan, settings, wave, prefix_tokens)
+    if target is None:
+        out = dumps_compact(payload)
+        if settings.execution == "subscription" and plan.chunks >= config.TELEMETRY_MIN_CHUNKS:
+            out += "\n\n" + footer
+        return out
+    text = dumps_compact(payload) + "\n"
+    try:
+        await asyncio.to_thread(write_output, target, text)
+    except OSError as e:
+        raise BatchError(f"the workers finished, but output_path could not be written: {e}") from None
+    logger.info(
+        "batch output batch=%s bytes=%d sha256=%s",
+        plan.wave.batch_id,
+        len(text.encode()),
+        hashlib.sha256(text.encode()).hexdigest()[:12],
+    )
+    return dumps_compact(output_confirmation(target, payload)) + "\n\n" + footer
 
 
 def _endpoint(settings: config.WorkerSettings) -> Endpoint | ClaudeCli:
@@ -340,6 +376,100 @@ def _payload(
     return payload
 
 
+# --- output_path ---------------------------------------------------------------------
+
+
+def prepare_output(output_path: str, dataset_path: str) -> Path:
+    """Resolve ``output_path``, refuse unusable targets, and create its parent directories."""
+    if not isinstance(output_path, str) or not output_path.strip():
+        raise BatchError("output_path must be a non-empty file path")
+    target = Path(output_path).expanduser().resolve()
+    if target.is_dir():
+        raise BatchError(f"output_path is a directory: {target}. Give a file path, such as {target / 'result.json'}")
+    if target == Path(dataset_path).expanduser().resolve():
+        raise BatchError("output_path is the dataset itself; choose another file so the input is not overwritten")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise BatchError(f"cannot create the directory for output_path ({target.parent}): {e.strerror or e}") from None
+    if not os.access(target.parent, os.W_OK | os.X_OK):
+        raise BatchError(f"cannot write to the directory for output_path: {target.parent}")
+    return target
+
+
+def write_output(target: Path, text: str) -> None:
+    """Write ``text`` to ``target`` owner-only (0600) and atomically: a reader never sees half a file."""
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)  # exact, whatever the umask
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+
+
+def merged_records(payload: dict[str, Any]) -> tuple[str, list[Any]]:
+    """Where the merged records sit in ``payload`` (a JSONPath) and what they are.
+
+    Broadcast: the per-prompt ``results``. MapReduce: a list ``result`` itself; for an object
+    ``result``, its longest list field (the first in key order on a tie), or else the object
+    as one record.
+    """
+    if payload["mode"] == "broadcast":
+        return "$.results", payload["results"]
+    result = payload.get("result")
+    if result is None:
+        return "$.result", []
+    if isinstance(result, list):
+        return "$.result", result
+    if isinstance(result, dict):
+        lists = [(k, v) for k, v in result.items() if isinstance(v, list)]
+        if lists:
+            key, items = max(lists, key=lambda kv: len(kv[1]))
+            step = f".{key}" if _IDENTIFIER.match(key) else f"[{json.dumps(key, ensure_ascii=False)}]"
+            return f"$.result{step}", items
+    return "$.result", [result]
+
+
+def output_confirmation(target: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """The compact reply for an ``output_path`` call; the full payload stays on disk."""
+    at, records = merged_records(payload)
+    out: dict[str, Any] = {
+        "output_path": str(target),
+        "record_count": len(records),
+        "records_at": at,
+        "sample": [_preview(r) for r in records[:_SAMPLE_RECORDS]],
+    }
+    # Failures must not disappear behind the file; their details are in it.
+    for key in ("failed", "unparsed"):
+        if payload.get(key):
+            out[key] = len(payload[key])
+    return out
+
+
+def _preview(value: Any) -> Any:
+    """``value`` with its shape kept and its size bounded: long strings, lists and objects clipped."""
+    if isinstance(value, str):
+        return value if len(value) <= _PREVIEW_CHARS else value[: _PREVIEW_CHARS - 1] + "…"
+    if isinstance(value, list):
+        out = [_preview(v) for v in value[:_PREVIEW_LIST_ITEMS]]
+        if len(value) > _PREVIEW_LIST_ITEMS:
+            out.append(f"…+{len(value) - _PREVIEW_LIST_ITEMS} more")
+        return out
+    if isinstance(value, dict):
+        items = list(value.items())
+        clipped = {k: _preview(v) for k, v in items[:_PREVIEW_KEYS]}
+        if len(items) > _PREVIEW_KEYS:
+            clipped["…"] = f"+{len(items) - _PREVIEW_KEYS} more keys"
+        return clipped
+    return value
+
+
 _FENCE = re.compile(r"^```[a-zA-Z0-9_-]*\s*\n(.*)\n```\s*$", re.DOTALL)
 
 
@@ -393,7 +523,7 @@ def _dedupe(items) -> list[Any]:
 
 
 def telemetry_footer(plan: Plan, settings: config.WorkerSettings, wave: WaveResult, prefix_tokens: int) -> str:
-    """Two factual lines for subscription mode: where the tokens went, and how the wave ran."""
+    """Two factual lines: where the tokens went, and how the wave ran (subscription mode, output_path)."""
     n = plan.chunks
     total = wave.input_tokens + wave.cache_read_tokens + wave.cache_write_tokens
     line1 = (

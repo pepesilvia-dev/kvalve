@@ -15,7 +15,7 @@ async def test_inspect_dataset_is_registered():
     assert tools["inspect_dataset"].input_schema["required"] == ["path"]
     assert "batch_compile" in tools["inspect_dataset"].description
     assert tools["batch_compile"].input_schema["required"] == ["path", "prompts"]
-    assert "output_schema" in tools["batch_compile"].input_schema["properties"]
+    assert {"output_schema", "output_path"} <= set(tools["batch_compile"].input_schema["properties"])
 
 
 async def test_call_returns_compact_json_text():
@@ -54,3 +54,17 @@ async def test_batch_compile_errors_reach_the_model():
         result = await client.call_tool("batch_compile", {"path": str(FIXTURES / "customers.csv"), "prompts": []})
     assert result.is_error
     assert "non-empty list" in result.content[0].text
+
+
+async def test_batch_compile_output_path_end_to_end(monkeypatch, fake_claude, tmp_path):
+    for name in ("WORKER_API_KEY", "WORKER_BASE_URL", "WORKER_MODEL", "WORKER_PROVIDER", "WORKER_CONCURRENCY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CLAUDE_CLI_PATH", fake_claude.path)
+    target = tmp_path / "out" / "r.json"
+    args = {"path": str(FIXTURES / "customers.csv"), "prompts": ["a", "b", "c"], "output_path": str(target)}
+    async with Client(mcp) as client:
+        result = await client.call_tool("batch_compile", args)
+    assert not result.is_error
+    confirmation = json.loads(result.content[0].text.split("\n\n")[0])
+    assert confirmation["output_path"] == str(target) and confirmation["record_count"] == 3
+    assert json.loads(target.read_text())["mode"] == "broadcast"

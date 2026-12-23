@@ -30,7 +30,7 @@ Token counts use tiktoken's `o200k_base` encoding by default; set `AI_COMPILER_E
 - **Budgets:** both limits are auto-tuned from the median cleaned tokens per record. Dense short records (median ≤ 160) get 4,000 tokens and up to `DENSE_MAX_RECORDS_PER_SLICE = 100` records per slice. Medium records get 8,000 tokens (`DEFAULT_SLICE_TOKENS`), and long narrative documents (median > 4,000) get room for two typical records, up to 18,000 tokens. Both of these tiers allow up to `MAX_RECORDS_PER_SLICE = 25` records per slice. Passing `slice_tokens` or `max_records_per_slice` overrides either limit, and the other one keeps the value for the data's tier.
 - **Deterministic:** the same input always produces byte-identical slices. Logs contain only counts and a SHA-256 prefix.
 
-## `batch_compile(path, prompts, output_schema=None)`
+## `batch_compile(path, prompts, output_schema=None, output_path=None)`
 
 Cleans and packs the whole dataset with the packer, then routes the call:
 
@@ -52,6 +52,23 @@ The execution mode is chosen from the environment on every call:
 
 - **API mode:** the prefix is serialized canonically and hashed with SHA-256. Request 1 runs alone to warm the KV cache; requests 2..N then run concurrently, with exponential backoff on 429, 5xx and transport errors. The prefix carries `cache_control` on Anthropic and a `prompt_cache_key` derived from its hash on OpenAI-compatible endpoints. If request 1 fails, the batch is aborted. Failures in requests 2..N are listed under `failed`. On `api.anthropic.com`, supported models also send server-side refusal fallbacks (`fallbacks: "default"`). Workers get one turn and no tools.
 - **Subscription mode** (neither `WORKER_API_KEY` nor `WORKER_BASE_URL` set): the same warm-up barrier and fan-out, run through headless Claude Code on the CLI's own login. Each request is one `claude -p` process with no tools, no MCP servers, no settings and no saved session. The prefix is written once per wave to an owner-only temporary file and passed as the system prompt (`--system-prompt-file`); the suffix goes in on stdin; the temporary directory is deleted when the wave ends. The call returns the same merged payload as API mode, with `"execution":"subscription"` and `"provider":"claude-cli"`, so the outer agent has no chunks to read and no subagents to start. From 4 chunks on, a 2-line telemetry footer follows the JSON after a blank line: measured input, cache-read and output tokens, then the run shape, duration and the CLI's list-price cost estimate. The CLI retries API errors itself, so a failed worker is not retried again; it is listed under `failed`. If request 1 fails, the batch is aborted.
+
+### Writing results to disk (`output_path`)
+
+For outputs too large to hand back to the agent, pass `output_path`. The full JSON payload, the same object the call would otherwise return, is written to that file, and the call returns only a confirmation:
+
+```text
+{"output_path":"/abs/path/result.json","record_count":412,"records_at":"$.result.cancelled","sample":[{...},{...}]}
+
+telemetry: ...
+claude-cli (haiku): 1 warm-up + 11 calls at concurrency 4 in 38.2s; 12 of 12 succeeded; ...
+```
+
+- **The file:** written atomically (temporary file, then rename) with exactly `0600` permissions, whatever the umask, replacing any existing file. Missing parent directories are created, and `~` is expanded. The confirmation gives the resolved absolute path.
+- **Records:** `records_at` says where the merged records sit in the file. In Broadcast mode they are the per-prompt `results`. In MapReduce mode they are `result` itself when it is a list. When `result` is an object, they are its longest list field (the first in key order on a tie), or the object itself as one record when it has no list fields. `record_count` counts them, and `sample` holds the first 2. Sample strings are clipped to 200 characters, lists to 3 items and objects to 20 keys, so the sample keeps the record's shape at a bounded size. The file itself is never clipped.
+- **Failures:** `failed` and `unparsed` give counts when they are nonzero; the details are in the file.
+- **Telemetry:** the 2-line footer is always appended, in both execution modes and at any chunk count.
+- **Checked up front:** the path is validated before any worker runs. A directory, the dataset file itself, or a parent directory that can't be created or written is refused at no cost.
 
 Logs on stderr contain only hashes, token counts and cache telemetry. Providers only cache prefixes above a minimum length (model-dependent, 512 to 4,096 tokens), so a short MapReduce rubric is usually not cached. Broadcast prefixes, which hold the whole dataset, are. In subscription mode each worker also carries Claude Code's own request overhead on top of the prefix, and `telemetry` counts only the worker's main request.
 
