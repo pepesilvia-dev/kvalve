@@ -7,7 +7,7 @@ A local pre-flight data compiler, packaged as an MCP server. It cleans and profi
 - [x] Step 1: project skeleton + `inspect_dataset`
 - [x] Step 2: local cleaner + `tiktoken` bin-packer
 - [x] Step 3: `batch_compile` (warm-up barrier + async fan-out)
-- [ ] Step 4: tests & MCP registration hardening
+- [x] Step 4: harness integration (MCP registration + `PreToolUse` read guard)
 
 ## `inspect_dataset(path)`
 
@@ -61,7 +61,21 @@ uv run pytest            # tests
 uv run ai-compiler       # MCP server over stdio
 ```
 
-Register it with Claude Code:
+## Claude Code integration
+
+Opening Claude Code in this repository picks up two checked-in files:
+
+- [.mcp.json](.mcp.json) registers the server as `ai-compiler` (`uv run ai-compiler`), and [.claude/settings.json](.claude/settings.json) enables it.
+- [.claude/settings.json](.claude/settings.json) also installs [hooks/pre_read_hook.py](hooks/pre_read_hook.py) as a `PreToolUse` hook on `Read` and `Bash`. It runs on the system `python3` and uses only the standard library.
+
+The hook denies calls that would dump a large data file into the agent's context, and the denial tells the agent to use `inspect_dataset` or `batch_compile` instead. A file counts as large data when it is over 25,600 bytes and has one of these extensions: `.json`, `.jsonl`, `.csv`, `.tsv`, `.xml`, `.html`, `.mbox`, `.eml`, `.log`, `.txt`.
+
+- **Denied:** a `Read` with no `limit` or a `limit` above 200 lines, and `cat`/`head`/`tail`/`jq`/`less`/`more` on such a file in `Bash`, whether the file is an argument or comes in through `<`.
+- **Allowed:** a `Read` with a `limit` of 200 lines or fewer (with `offset` to start anywhere, such as the end of a log), Bash commands whose stdout goes to a file (`head -n 1000 big.csv > sample.csv`), code and config files, small files, directories and missing paths (so the tool reports its own error). Subscription-mode wave files (`chunk_N.txt` and `manifest.json` in a wave directory) are also allowed, because subagents are meant to read them.
+- `head`/`tail` get no line-count exemption, because a single line of minified JSON can be megabytes.
+- If the hook gets input it cannot parse, it allows the call.
+
+To use the server from another project, register it with an absolute directory:
 
 ```bash
 claude mcp add ai-compiler -- uv run --directory ~/projects/ai-compiler ai-compiler

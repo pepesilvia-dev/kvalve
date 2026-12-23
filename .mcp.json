@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "ai-compiler": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "ai-compiler"]
+    }
+  }
+}
