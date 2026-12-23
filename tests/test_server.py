@@ -49,7 +49,12 @@ async def test_batch_compile_subscription_mode_end_to_end(monkeypatch, fake_clau
     assert len(fake_claude.calls()) == 3
 
 
-async def test_batch_compile_errors_reach_the_model():
+async def test_batch_compile_errors_reach_the_model(monkeypatch):
+    # A worker must resolve before prompt validation runs; a fake key gives one on any machine
+    # (no claude/codex CLI needed), and validation fails before any request is sent.
+    for name in ("WORKER_BASE_URL", "WORKER_MODEL", "WORKER_PROVIDER", "WORKER_CONCURRENCY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("WORKER_API_KEY", "sk-ant-test")  # Anthropic format: has a default model
     async with Client(mcp) as client:
         result = await client.call_tool("batch_compile", {"path": str(FIXTURES / "customers.csv"), "prompts": []})
     assert result.is_error
