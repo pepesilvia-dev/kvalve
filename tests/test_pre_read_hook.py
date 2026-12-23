@@ -101,17 +101,29 @@ def test_relative_path_resolves_against_cwd(tmp_path):
     assert read("sub/big.jsonl", tmp_path / "sub") is None  # resolves to sub/sub/big.jsonl: missing
 
 
-def test_subscription_wave_files_stay_readable(tmp_path):
+def test_spilled_tool_results_stay_readable(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
+    session = tmp_path / ".claude" / "projects" / "-home-me-proj" / "0a1b-session"
+    spilled = make(session / "tool-results" / "abc123.txt", BIG)
+    assert read(spilled, tmp_path) is None
+    assert bash(f"cat {spilled}", tmp_path) is None
+    # Only the tool-results directory is exempt, and only under the Claude config directory.
+    assert_denied(read(make(session / "notes.txt", BIG), tmp_path))
+    assert_denied(read(make(tmp_path / "tool-results" / "abc123.txt", BIG), tmp_path))
+
+
+def test_tool_results_default_to_the_home_claude_directory(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    spilled = make(tmp_path / ".claude" / "projects" / "p" / "s" / "tool-results" / "out.txt", BIG)
+    assert read(spilled, tmp_path) is None
+
+
+def test_old_wave_chunk_files_are_no_longer_exempt(tmp_path):
     wave = tmp_path / ".ai_compiler" / "waves" / "abc123"
-    chunks = [make(wave / f"chunk_{k}.txt", BIG) for k in (1, 2, 3)]
-    manifest = make(wave / "manifest.json", BIG)
-    for f in [*chunks, manifest]:
-        assert read(f, tmp_path) is None
-    assert bash(f"cat {chunks[1]}", tmp_path) is None
-
-
-def test_chunk_named_file_without_a_wave_is_still_denied(tmp_path):
-    assert_denied(read(make(tmp_path / "chunk_2.txt", BIG), tmp_path))
+    make(wave / "manifest.json", 10)
+    make(wave / "chunk_1.txt", BIG)
+    assert_denied(read(make(wave / "chunk_2.txt", BIG), tmp_path))
 
 
 # --- Bash ---------------------------------------------------------------------

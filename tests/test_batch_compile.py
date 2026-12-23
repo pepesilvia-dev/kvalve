@@ -1,8 +1,8 @@
-"""batch_compile routing, both execution modes, merging, and telemetry, with a mocked HTTP layer."""
+"""batch_compile routing, both execution modes, merging, and telemetry, with a mocked HTTP layer
+and a fake ``claude`` executable."""
 
 import json
 import re
-import stat
 from pathlib import Path
 
 import httpx
@@ -11,7 +11,6 @@ import pytest
 from ai_compiler import config
 from ai_compiler.batch import (
     BatchError,
-    chunk_text,
     merge_json,
     parse_json_reply,
     plan_batch,
@@ -19,7 +18,7 @@ from ai_compiler.batch import (
 )
 from conftest import FIXTURES, make_orders, write_csv
 
-SUBSCRIPTION_ENV = ("WORKER_API_KEY", "WORKER_BASE_URL", "WORKER_MODEL", "WORKER_PROVIDER", "WAVE_DIR")
+WORKER_ENV = ("WORKER_API_KEY", "WORKER_BASE_URL", "WORKER_MODEL", "WORKER_PROVIDER", "WORKER_CONCURRENCY")
 
 
 @pytest.fixture
@@ -28,11 +27,12 @@ def big_csv(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def subscription(monkeypatch, tmp_path):
-    for name in SUBSCRIPTION_ENV:
+def subscription(monkeypatch, fake_claude):
+    """Subscription mode with the fake claude executable as the worker."""
+    for name in WORKER_ENV:
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("WAVE_DIR", str(tmp_path / "waves"))
-    return tmp_path / "waves"
+    monkeypatch.setenv("CLAUDE_CLI_PATH", fake_claude.path)
+    return fake_claude
 
 
 def anthropic_settings(**kw) -> config.WorkerSettings:
@@ -65,13 +65,18 @@ def slice_index(request: httpx.Request) -> int:
 
 def test_worker_settings_dual_mode_detection():
     sub = config.worker_settings({})
-    assert sub.execution == "subscription" and sub.wave_dir == ".ai_compiler/waves"
+    assert (sub.execution, sub.provider, sub.model, sub.concurrency) == ("subscription", "claude-cli", "haiku", 4)
     assert config.worker_settings({"WORKER_API_KEY": "  "}).execution == "subscription"
+    tuned = config.worker_settings({"WORKER_MODEL": "sonnet", "WORKER_CONCURRENCY": "2"})
+    assert (tuned.execution, tuned.model, tuned.concurrency) == ("subscription", "sonnet", 2)
 
     ant = config.worker_settings({"WORKER_API_KEY": "sk-ant-x"})
-    assert (ant.execution, ant.provider, ant.base_url, ant.model) == (
-        "api", "anthropic", "https://api.anthropic.com", "claude-opus-5-5"
+    assert (ant.execution, ant.provider, ant.base_url, ant.model, ant.concurrency) == (
+        "api", "anthropic", "https://api.anthropic.com", "claude-opus-5-5", 8
     )
+    for bad in ("0", "many", "-2"):
+        with pytest.raises(ValueError, match="WORKER_CONCURRENCY"):
+            config.worker_settings({"WORKER_CONCURRENCY": bad})
 
     router = config.worker_settings({"WORKER_BASE_URL": "http://localhost:4000/v1", "WORKER_MODEL": "m"})
     assert (router.provider, router.api_key, router.model) == ("openai", "sk-local", "m")
@@ -139,70 +144,89 @@ def test_invalid_arguments(prompts, schema, message):
 # --- subscription mode ------------------------------------------------------------------
 
 
-async def test_subscription_mode_writes_the_wave_and_returns_chunk_1(subscription, big_csv):
+async def test_subscription_mode_runs_cli_workers_and_returns_the_merged_result(subscription, big_csv, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     out = await run_batch(str(big_csv), ["Find cancelled orders"])
-    header = json.loads(out.split("\n\n", 1)[0])
-    n = header["chunks"]
-    assert header["execution"] == "subscription" and header["mode"] == "mapreduce" and n >= 4
-
-    batch_dir = subscription / header["batch_id"]
-    chunk_paths = [batch_dir / f"chunk_{k}.txt" for k in range(1, n + 1)]
-    assert header["manifest"] == [str(p) for p in chunk_paths[1:]]  # exact paths of chunks 2..N
-    assert all(p.exists() for p in chunk_paths)
-    assert not list(batch_dir.glob(".*.tmp"))
+    body, footer = out.split("\n\n")
+    payload = json.loads(body)
+    n = payload["chunks"]
+    assert n >= 4 and payload["succeeded"] == n and "failed" not in payload
+    assert (payload["execution"], payload["mode"], payload["provider"], payload["model"]) == (
+        "subscription", "mapreduce", "claude-cli", "haiku"
+    )
+    assert payload["result"] == {"seen": list(range(1, n + 1))}  # merged locally, in slice order
 
     plan = plan_batch(big_csv, ["Find cancelled orders"])
-    assert plan.wave.batch_id == header["batch_id"]
-    for k, p in enumerate(chunk_paths, 1):
-        text = p.read_text(encoding="utf-8")
-        assert text == chunk_text(plan.wave, k)
-        assert text.startswith(plan.wave.prefix + "\n\n")  # locked canonical rubric, byte for byte
-        assert stat.S_IMODE(p.stat().st_mode) == 0o600
-    assert stat.S_IMODE(batch_dir.stat().st_mode) == 0o700
+    calls = subscription.calls()
+    assert calls[0]["index"] == 1 and sorted(c["index"] for c in calls) == list(range(1, n + 1))
+    assert {c["prefix_sha256"] for c in calls} == {plan.wave.prefix_sha256}  # locked rubric, byte for byte
+    assert all(c["argv"][c["argv"].index("--model") + 1] == "haiku" for c in calls)
 
-    chunk_1 = chunk_paths[0].read_text(encoding="utf-8")
-    assert f"=== chunk_1 ({chunk_paths[0]}) ===\n{chunk_1}=== end chunk_1 ===" in out
-    for p in chunk_paths[1:]:
-        assert p.read_text(encoding="utf-8").split("</slice>")[0][-200:] not in out  # other data stays out
+    t = payload["telemetry"]
+    assert t["cache_write_tokens"] == 5000 + 600 * (n - 1) and t["cache_read_tokens"] == 4400 * (n - 1)
+    assert t["cost_usd"] == pytest.approx(0.001 * n)
 
-    manifest = json.loads((batch_dir / "manifest.json").read_text())
-    assert manifest["prefix_sha256"] == plan.wave.prefix_sha256
-    assert [c["path"] for c in manifest["chunks"]] == [str(p) for p in chunk_paths]
+    line1, line2 = footer.split("\n")
+    assert line1.startswith("telemetry:") and f"{n} chunks × {t['prefix_tokens']:,}-token shared prefix" in line1
+    assert f"{t['cache_read_tokens']:,} ({t['cache_hit_rate']:.0%}) of them read from cache" in line1
+    assert line2.startswith(f"claude-cli (haiku): 1 warm-up + {n - 1} calls at concurrency 4 in ")
+    assert f"{n} of {n} succeeded; list-price estimate $" in line2
 
-    footer = out.split("=== end chunk_1 ===", 1)[1].strip().split("\n")
-    assert len(footer) == 2
-    assert footer[0].startswith("telemetry:") and f"{n} chunks" in footer[0]
-    assert footer[1].startswith("API mode est.") and f"instead of {n}" in footer[1]
+    # No wave files: nothing is written under the working directory, and no data comes back.
+    assert not (tmp_path / ".ai_compiler").exists()
+    assert "Customer 0" not in out
 
 
-async def test_subscription_rerun_is_idempotent(subscription, big_csv):
-    first = await run_batch(str(big_csv), ["task"])
-    second = await run_batch(str(big_csv), ["task"])
-    assert first == second
-    assert len(list(subscription.iterdir())) == 1
+async def test_subscription_model_and_concurrency_come_from_the_environment(subscription, big_csv, monkeypatch):
+    monkeypatch.setenv("WORKER_MODEL", "sonnet")
+    monkeypatch.setenv("WORKER_CONCURRENCY", "2")
+    out = await run_batch(str(big_csv), ["task"])
+    assert json.loads(out.split("\n\n")[0])["model"] == "sonnet"
+    assert "claude-cli (sonnet): " in out and "at concurrency 2 in " in out
+    assert {c["argv"][c["argv"].index("--model") + 1] for c in subscription.calls()} == {"sonnet"}
 
 
-async def test_no_footer_below_four_chunks(subscription):
+async def test_subscription_broadcast_and_no_footer_below_four_chunks(subscription):
     out = await run_batch(str(FIXTURES / "customers.csv"), ["a", "b", "c"])
-    assert json.loads(out.split("\n\n", 1)[0])["chunks"] == 3
-    assert out.endswith("=== end chunk_1 ===")
+    payload = json.loads(out)  # nothing after the JSON
+    assert payload["mode"] == "broadcast" and payload["chunks"] == 3
+    assert payload["results"] == [{"prompt": k, "output": {"seen": [k]}} for k in (1, 2, 3)]
 
 
-def test_footer_reports_a_cache_discount_for_a_large_prefix(subscription, monkeypatch):
-    from ai_compiler.batch import telemetry_footer
+async def test_subscription_failed_workers_are_reported(subscription, big_csv, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_FAIL", "3")
+    out = await run_batch(str(big_csv), ["task"])
+    payload = json.loads(out.split("\n\n")[0])
+    n = payload["chunks"]
+    assert payload["failed"] == [{"chunk": 3, "error": "claude exited with code 3: boom: not logged in"}]
+    assert payload["succeeded"] == n - 1 and 3 not in payload["result"]["seen"]
+    assert f"{n - 1} of {n} succeeded" in out
 
-    plan = plan_batch(FIXTURES / "customers.csv", ["a", "b", "c", "d"])
-    line1, line2 = telemetry_footer(plan, 10_000, [10, 10, 10, 10]).split("\n")
-    assert "4 chunks × 10,000-token shared prefix = 40,040 input tokens, 30,000 (75%)" in line1
-    # 1.25 * 10000 + 0.1 * 30000 + 40 = 15540 of 40040 -> 61% saved
-    assert line2.endswith("cut input cost ~61%.")
-    assert "under the" in telemetry_footer(plan, 100, [10] * 4).split("\n")[1]
+
+async def test_subscription_warm_up_failure_aborts_the_batch(subscription, big_csv, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_FAIL", "crash")
+    with pytest.raises(BatchError, match="warm-up request failed, fan-out aborted: claude exited with code 3"):
+        await run_batch(str(big_csv), ["task"])
+    assert len(subscription.calls()) == 1
 
 
-async def test_subscription_broadcast_limit_is_tighter(subscription, big_csv, monkeypatch):
-    monkeypatch.setattr(config, "SUBSCRIPTION_BROADCAST_MAX_TOKENS", 2_000)
-    with pytest.raises(BatchError, match="2,000-token limit"):
-        await run_batch(str(big_csv), ["a", "b", "c"])
+async def test_subscription_without_a_claude_binary_says_how_to_fix_it(subscription, big_csv, monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_CLI_PATH", str(tmp_path / "missing" / "claude"))
+    with pytest.raises(BatchError, match="Set CLAUDE_CLI_PATH to the claude binary"):
+        await run_batch(str(big_csv), ["task"])
+
+
+async def test_subscription_accepts_an_injected_runner(subscription, big_csv):
+    seen = []
+
+    async def runner(argv, stdin, env, cwd):
+        seen.append(stdin.decode().split("\n", 1)[0])
+        return 0, json.dumps({"is_error": False, "result": "nope", "stop_reason": "refusal" if len(seen) == 2 else "end_turn"}).encode(), b""
+
+    payload = json.loads((await run_batch(str(big_csv), ["task"], cli_runner=runner)).split("\n\n")[0])
+    assert seen[0].startswith('<slice index="1"') and not subscription.calls()
+    assert payload["result"] is None and len(payload["unparsed"]) == payload["chunks"] - 1
+    assert [f["error"] for f in payload["failed"]] == ["the model declined this request (stop_reason: refusal)"]
 
 
 # --- API mode ---------------------------------------------------------------------------

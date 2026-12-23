@@ -10,18 +10,18 @@ Routing (``plan_batch``):
 The designed thresholds are N >= 3 slices and M >= 3 prompts. Below them the same modes still run
 and say in ``notes`` that the fan-out has little to gain.
 
-Execution (``run_batch``), chosen from the environment at call time (``config.worker_settings``):
+Execution (``run_batch``), chosen from the environment at call time (``config.worker_settings``).
+Both modes run ``dispatcher.run_wave`` (warm-up barrier, then the concurrent fan-out) and return
+the merged payload:
 
-- **API mode**: ``dispatcher.run_wave`` (warm-up barrier, then the concurrent fan-out).
-- **Subscription mode**: no API calls. The wave is written to ``WAVE_DIR/<batch_id>/`` as
-  ``chunk_k.txt`` (prefix + suffix k) and ``manifest.json``, and chunk_1 is returned inline.
+- **API mode**: HTTP requests to the configured worker endpoint.
+- **Subscription mode**: headless ``claude -p`` workers on the CLI's own login. From
+  ``TELEMETRY_MIN_CHUNKS`` chunks on, a 2-line telemetry footer follows the payload.
 """
 
 import asyncio
 import json
 import logging
-import math
-import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,24 +32,25 @@ import httpx
 from ai_compiler import config
 from ai_compiler.cleaners import dumps_compact
 from ai_compiler.dispatcher import (
+    CLI_PATH_ENV,
+    ClaudeCli,
+    CliRunner,
     Endpoint,
     RetryPolicy,
     WarmupError,
     Wave,
     WaveResult,
     canonical_json,
+    find_claude_cli,
     run_wave,
-    sha256_hex,
 )
 from ai_compiler.formats import list_dataset_files
 from ai_compiler.packer import Dataset, PackResult, Slice, pack, split_dataset
-from ai_compiler.tokens import count_tokens, count_tokens_batch
+from ai_compiler.tokens import count_tokens
 
 logger = logging.getLogger(__name__)
 
 PROTOCOL = "ai-compiler/1"
-# Joins the prefix to a suffix in subscription-mode chunk files.
-CHUNK_JOIN = "\n\n"
 
 _WORKER = "Single-turn data worker. You have no tools and get no follow-up turn: answer in this one reply."
 _JSON_ONLY = "Reply with JSON only: no prose before or after it, no code fences."
@@ -209,6 +210,7 @@ async def run_batch(
     *,
     settings: config.WorkerSettings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    cli_runner: CliRunner | None = None,
 ) -> str:
     """Run ``batch_compile`` end to end and return the exact text handed to the agent."""
     if settings is None:
@@ -216,12 +218,9 @@ async def run_batch(
             settings = config.worker_settings()
         except ValueError as e:
             raise BatchError(str(e)) from None
-    api = settings.execution == "api"
-    if api and settings.model is None:
-        raise BatchError("WORKER_MODEL must be set for an OpenAI-compatible worker endpoint")
-    cap = config.BROADCAST_MAX_TOKENS if api else config.SUBSCRIPTION_BROADCAST_MAX_TOKENS
+    endpoint = _endpoint(settings)
     # Cleaning, packing and hashing are CPU bound; keep the event loop responsive.
-    plan = await asyncio.to_thread(plan_batch, path, prompts, output_schema, broadcast_max_tokens=cap)
+    plan = await asyncio.to_thread(plan_batch, path, prompts, output_schema)
     prefix_tokens = count_tokens(plan.wave.prefix)
     logger.info(
         "batch plan batch=%s mode=%s execution=%s format=%s records=%d chunks=%d prefix_sha256=%s "
@@ -236,27 +235,6 @@ async def run_batch(
         prefix_tokens,
         plan.data_tokens,
     )
-    if not api:
-        return await asyncio.to_thread(write_wave, plan, settings.wave_dir, prefix_tokens)
-    return await _run_api(plan, settings, prefix_tokens, transport)
-
-
-# API mode
-
-
-async def _run_api(
-    plan: Plan,
-    settings: config.WorkerSettings,
-    prefix_tokens: int,
-    transport: httpx.AsyncBaseTransport | None,
-) -> str:
-    endpoint = Endpoint(
-        provider=settings.provider,
-        base_url=settings.base_url,
-        model=settings.model,
-        api_key=settings.api_key,
-        max_output_tokens=config.WORKER_MAX_OUTPUT_TOKENS,
-    )
     retry = RetryPolicy(
         max_retries=config.WORKER_MAX_RETRIES,
         base_seconds=config.WORKER_BACKOFF_BASE_SECONDS,
@@ -266,17 +244,48 @@ async def _run_api(
         wave = await run_wave(
             endpoint,
             plan.wave,
-            concurrency=config.WORKER_CONCURRENCY,
+            concurrency=settings.concurrency,
             retry=retry,
             timeout=config.WORKER_TIMEOUT_SECONDS,
             transport=transport,
+            runner=cli_runner,
         )
     except WarmupError as e:
         raise BatchError(f"warm-up request failed, fan-out aborted: {str(e).removeprefix('request 1: ')}") from None
-    return dumps_compact(_api_payload(plan, endpoint, wave, prefix_tokens))
+    out = dumps_compact(_payload(plan, settings, endpoint, wave, prefix_tokens))
+    if settings.execution == "subscription" and plan.chunks >= config.TELEMETRY_MIN_CHUNKS:
+        out += "\n\n" + telemetry_footer(plan, settings, wave, prefix_tokens)
+    return out
 
 
-def _api_payload(plan: Plan, endpoint: Endpoint, wave: WaveResult, prefix_tokens: int) -> dict[str, Any]:
+def _endpoint(settings: config.WorkerSettings) -> Endpoint | ClaudeCli:
+    if settings.execution == "subscription":
+        cli = find_claude_cli()
+        if cli is None:
+            raise BatchError(
+                "subscription mode runs workers through the claude CLI, but no executable was found. "
+                f"Set {CLI_PATH_ENV} to the claude binary, put claude on PATH, or set WORKER_API_KEY "
+                "or WORKER_BASE_URL to use a worker API instead."
+            )
+        return ClaudeCli(path=cli, model=settings.model)
+    if settings.model is None:
+        raise BatchError("WORKER_MODEL must be set for an OpenAI-compatible worker endpoint")
+    return Endpoint(
+        provider=settings.provider,
+        base_url=settings.base_url,
+        model=settings.model,
+        api_key=settings.api_key,
+        max_output_tokens=config.WORKER_MAX_OUTPUT_TOKENS,
+    )
+
+
+def _payload(
+    plan: Plan,
+    settings: config.WorkerSettings,
+    endpoint: Endpoint | ClaudeCli,
+    wave: WaveResult,
+    prefix_tokens: int,
+) -> dict[str, Any]:
     failed = [{"chunk": i, "error": msg} for i, msg in sorted(wave.errors.items())]
     notes = list(plan.notes)
     parsed: list[tuple[int, Any]] = []
@@ -295,7 +304,7 @@ def _api_payload(plan: Plan, endpoint: Endpoint, wave: WaveResult, prefix_tokens
     failed.sort(key=lambda f: f["chunk"])
 
     payload: dict[str, Any] = {
-        "execution": "api",
+        "execution": settings.execution,
         "mode": plan.mode,
         "batch_id": plan.wave.batch_id,
         "provider": endpoint.provider,
@@ -326,6 +335,8 @@ def _api_payload(plan: Plan, endpoint: Endpoint, wave: WaveResult, prefix_tokens
         "cache_hit_rate": wave.cache_hit_rate,
         "seconds": round(wave.seconds, 2),
     }
+    if wave.cost_usd is not None:
+        payload["telemetry"]["cost_usd"] = round(wave.cost_usd, 6)
     return payload
 
 
@@ -381,115 +392,19 @@ def _dedupe(items) -> list[Any]:
     return out
 
 
-# Subscription mode
-
-
-def chunk_text(wave: Wave, index: int) -> str:
-    """The bytes of ``chunk_<index>.txt``: the locked prefix, then suffix ``index`` (1-based)."""
-    return f"{wave.prefix}{CHUNK_JOIN}{wave.suffixes[index - 1]}\n"
-
-
-def write_wave(plan: Plan, wave_dir: str, prefix_tokens: int) -> str:
-    """Write the chunk files and manifest; return chunk_1 inline plus the paths of chunks 2..N."""
-    root = Path(wave_dir).expanduser()
-    if not root.is_absolute():
-        root = Path.cwd() / root
-    batch_dir = root / plan.wave.batch_id
-    batch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-
-    wave = plan.wave
-    texts = [chunk_text(wave, k) for k in range(1, plan.chunks + 1)]
-    paths = [batch_dir / f"chunk_{k}.txt" for k in range(1, plan.chunks + 1)]
-    for p, text in zip(paths, texts, strict=True):
-        _write_private(p, text)
-    suffix_tokens = count_tokens_batch(list(wave.suffixes))
-    manifest = {
-        "protocol": PROTOCOL,
-        "batch_id": wave.batch_id,
-        "mode": plan.mode,
-        "format": plan.format,
-        "prefix_sha256": wave.prefix_sha256,
-        "prefix_tokens": prefix_tokens,
-        "chunks": [
-            {"index": k, "path": str(p), "sha256": sha256_hex(t), "suffix_tokens": n, "label": label}
-            for k, (p, t, n, label) in enumerate(zip(paths, texts, suffix_tokens, plan.labels, strict=True), 1)
-        ],
-    }
-    _write_private(batch_dir / "manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
-    logger.info("wave written batch=%s chunks=%d", wave.batch_id, plan.chunks)
-
-    header: dict[str, Any] = {
-        "execution": "subscription",
-        "mode": plan.mode,
-        "batch_id": wave.batch_id,
-        "chunks": plan.chunks,
-        "prefix_sha256": wave.prefix_sha256[:16],
-        "prefix_tokens": prefix_tokens,
-        "manifest_file": str(batch_dir / "manifest.json"),
-        "manifest": [str(p) for p in paths[1:]],
-    }
-    if plan.notes:
-        header["notes"] = plan.notes
-    header["next"] = _next_steps(plan)
-    out = (
-        f"{dumps_compact(header)}\n\n"
-        f"=== chunk_1 ({paths[0]}) ===\n{texts[0]}=== end chunk_1 ==="
-    )
-    if plan.chunks >= config.TELEMETRY_MIN_CHUNKS:
-        out += "\n\n" + telemetry_footer(plan, prefix_tokens, suffix_tokens)
-    return out
-
-
-def _next_steps(plan: Plan) -> str:
-    if plan.chunks == 1:
-        return "Answer chunk_1 below, following its rubric. There are no further chunks."
-    merge = (
-        "Merge the JSON replies: objects key by key, lists concatenated with duplicates dropped."
-        if plan.mode == "mapreduce"
-        else "Keep the replies per question."
-    )
-    return (
-        "Answer chunk_1 below, following its rubric. Then give each manifest path to its own "
-        "single-turn sub-task (for example parallel subagents) that reads only that file and "
-        "answers it the same way. Every chunk file opens with the same prefix, byte for byte. "
-        + merge
-    )
-
-
-def telemetry_footer(plan: Plan, prefix_tokens: int, suffix_tokens: list[int]) -> str:
-    """Two factual lines: where the tokens go, and what API mode would change."""
-    n, p = plan.chunks, prefix_tokens
-    suffixes = sum(suffix_tokens)
-    total = n * p + suffixes
-    repeated = (n - 1) * p
-    rounds = 1 + math.ceil((n - 1) / config.WORKER_CONCURRENCY)
+def telemetry_footer(plan: Plan, settings: config.WorkerSettings, wave: WaveResult, prefix_tokens: int) -> str:
+    """Two factual lines for subscription mode: where the tokens went, and how the wave ran."""
+    n = plan.chunks
+    total = wave.input_tokens + wave.cache_read_tokens + wave.cache_write_tokens
     line1 = (
         f"telemetry: {plan.raw_bytes:,} raw bytes cleaned to {plan.data_tokens:,} tokens; {n} chunks × "
-        f"{p:,}-token shared prefix = {total:,} input tokens, {repeated:,} ({repeated / total:.0%}) of them "
-        "the repeated prefix."
+        f"{prefix_tokens:,}-token shared prefix; workers took {total:,} input tokens, "
+        f"{wave.cache_read_tokens:,} ({wave.cache_hit_rate:.0%}) of them read from cache, and returned "
+        f"{wave.output_tokens:,} output tokens."
     )
-    api = (
-        f"API mode est. (set WORKER_API_KEY or WORKER_BASE_URL): 1 warm-up + {n - 1} calls at "
-        f"concurrency {config.WORKER_CONCURRENCY} = {rounds} sequential rounds instead of {n}"
+    cost = "" if wave.cost_usd is None else f"; list-price estimate ${wave.cost_usd:.4f}"
+    line2 = (
+        f"{settings.provider} ({settings.model}): 1 warm-up + {n - 1} calls at concurrency "
+        f"{settings.concurrency} in {wave.seconds:.1f}s; {len(wave.results)} of {n} succeeded{cost}."
     )
-    if p < config.CACHE_MIN_PREFIX_TOKENS:
-        line2 = (
-            f"{api}; the {p:,}-token prefix is under the ~{config.CACHE_MIN_PREFIX_TOKENS:,}-token minimum "
-            "most providers cache, so no cache discount."
-        )
-    else:
-        cached = config.CACHE_WRITE_PRICE * p + config.CACHE_READ_PRICE * repeated + suffixes
-        line2 = (
-            f"{api}; prefix cache reads (~{config.CACHE_READ_PRICE:g}× input price, one "
-            f"{config.CACHE_WRITE_PRICE:g}× write) cut input cost ~{1 - cached / total:.0%}."
-        )
     return f"{line1}\n{line2}"
-
-
-def _write_private(path: Path, text: str) -> None:
-    """Write ``text`` owner-only (0600), replacing ``path`` atomically."""
-    tmp = path.with_name(f".{path.name}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-        f.write(text)
-    os.replace(tmp, path)

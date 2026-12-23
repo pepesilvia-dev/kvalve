@@ -1,18 +1,22 @@
-"""Prefix hashing, provider adapters, retries, and the warm-up barrier, against a mocked HTTP layer."""
+"""Prefix hashing, provider adapters, retries, and the warm-up barrier, against a mocked HTTP layer
+and a fake ``claude`` executable."""
 
 import asyncio
 import json
+import os
 
 import httpx
 import pytest
 
 from ai_compiler.dispatcher import (
+    ClaudeCli,
     Endpoint,
     RetryPolicy,
     WarmupError,
     Wave,
     call_worker,
     canonical_json,
+    find_claude_cli,
     run_wave,
     sha256_hex,
 )
@@ -242,3 +246,125 @@ async def test_logs_never_contain_prompt_or_reply_text(caplog):
     await run_wave(ANTHROPIC, wave, concurrency=2, retry=NO_WAIT, timeout=5, transport=httpx.MockTransport(handler))
     assert "SECRET" not in caplog.text
     assert wave.prefix_sha256[:12] in caplog.text
+
+
+# --- claude-cli adapter ----------------------------------------------------------------
+
+
+def executable(path) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_find_claude_cli_prefers_env_then_path_then_newest_vscode_extension(tmp_path):
+    home = tmp_path / "home"
+    ext = home / ".vscode-server" / "extensions"
+    old = executable(ext / "anthropic.claude-code-2.1.340-linux-x64" / "resources" / "native-binary" / "claude")
+    new = executable(ext / "anthropic.claude-code-2.1.1000-linux-x64" / "resources" / "native-binary" / "claude")
+    on_path = executable(tmp_path / "bin" / "claude")
+    explicit = executable(tmp_path / "custom" / "claude-dev")
+    base = {"HOME": str(home), "PATH": ""}
+
+    assert find_claude_cli(base) == new  # 2.1.1000 > 2.1.340: compared as versions, not as text
+    assert old != new
+    assert find_claude_cli(base | {"PATH": str(tmp_path / "bin")}) == on_path
+    assert find_claude_cli(base | {"PATH": str(tmp_path / "bin"), "CLAUDE_CLI_PATH": explicit}) == explicit
+    # A wrong CLAUDE_CLI_PATH is not silently replaced by another binary.
+    assert find_claude_cli(base | {"PATH": str(tmp_path / "bin"), "CLAUDE_CLI_PATH": str(tmp_path / "nope")}) is None
+    assert find_claude_cli({"HOME": str(tmp_path / "empty"), "PATH": ""}) is None
+
+
+def test_cli_argv_isolates_the_worker():
+    cli = ClaudeCli("/opt/claude", model="sonnet")
+    argv = cli.argv("/tmp/w/prefix.txt")
+    assert argv[:2] == ["/opt/claude", "-p"]
+    joined = " ".join(a or '""' for a in argv[2:])
+    assert joined == (
+        '--system-prompt-file /tmp/w/prefix.txt --tools "" --strict-mcp-config --no-session-persistence '
+        '--setting-sources "" --disable-slash-commands --permission-mode dontAsk --model sonnet --output-format json'
+    )
+    env = cli.env({"PATH": "/bin"})
+    assert env == {"PATH": "/bin", "AI_COMPILER_DISABLED": "1"}
+
+
+async def test_cli_wave_runs_real_processes_behind_the_barrier_and_cleans_up(fake_claude):
+    wave = wave_of(6, prefix="RUBRIC é\n" * 40)
+    result = await run_wave(ClaudeCli(fake_claude.path), wave, concurrency=3, timeout=30)
+
+    calls = fake_claude.calls()
+    assert calls[0]["index"] == 1 and sorted(c["index"] for c in calls) == [1, 2, 3, 4, 5, 6]
+    assert {c["prefix_sha256"] for c in calls} == {wave.prefix_sha256}  # byte-identical system prompt
+    assert {c["prefix_mode"] for c in calls} == {0o600}
+    assert {c["disabled"] for c in calls} == {"1"}
+    (prefix_file,) = {c["prefix_file"] for c in calls}  # written once for the whole wave
+    workdir = os.path.dirname(prefix_file)
+    assert {os.path.realpath(c["cwd"]) for c in calls} == {os.path.realpath(workdir)}
+    assert not os.path.exists(workdir)  # removed after the wave
+
+    assert [r.index for r in result.results] == [1, 2, 3, 4, 5, 6] and not result.errors
+    assert [json.loads(r.text) for r in result.results] == [{"seen": [i]} for i in range(1, 7)]
+    assert (result.cache_write_tokens, result.cache_read_tokens) == (5000 + 5 * 600, 5 * 4400)
+    assert (result.input_tokens, result.output_tokens) == (12, 24)
+    assert result.cost_usd == pytest.approx(0.006)
+
+
+async def test_cli_barrier_and_concurrency_limit_with_an_injected_runner():
+    events: list[tuple[str, int]] = []
+    in_flight = peak = 0
+
+    async def runner(argv, stdin, env, cwd):
+        nonlocal in_flight, peak
+        i = int(stdin.decode().removeprefix("item "))
+        assert open(argv[argv.index("--system-prompt-file") + 1]).read() == "PREFIX"
+        events.append(("start", i))
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.03 if i == 1 else 0.01)
+        in_flight -= 1
+        events.append(("end", i))
+        return 0, json.dumps({"is_error": False, "result": "{}", "usage": {"input_tokens": 1}}).encode(), b""
+
+    result = await run_wave(ClaudeCli("claude"), wave_of(9), concurrency=4, timeout=5, runner=runner)
+    assert events[:2] == [("start", 1), ("end", 1)]
+    assert peak == 4 and len(result.results) == 9 and result.cost_usd is None
+
+
+async def test_cli_warm_up_failure_aborts_and_still_cleans_up(fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_FAIL", "crash")
+    with pytest.raises(WarmupError, match="claude exited with code 3: boom: not logged in"):
+        await run_wave(ClaudeCli(fake_claude.path), wave_of(4), concurrency=2, timeout=30)
+    (call,) = fake_claude.calls()  # nothing was fanned out
+    assert not os.path.exists(os.path.dirname(call["prefix_file"]))
+
+
+async def test_cli_errors_timeouts_and_missing_binaries_are_reported_per_request():
+    async def runner(argv, stdin, env, cwd):
+        i = int(stdin.decode().removeprefix("item "))
+        if i == 2:
+            return 0, json.dumps({"is_error": True, "result": "Credit balance is too low", "api_error_status": 402}).encode(), b""
+        if i == 3:
+            await asyncio.sleep(5)
+        if i == 4:
+            raise FileNotFoundError("claude")
+        if i == 5:
+            return 0, b"not json", b""
+        return 0, json.dumps({"is_error": False, "result": "ok"}).encode(), b""
+
+    result = await run_wave(ClaudeCli("claude"), wave_of(6), concurrency=5, timeout=0.2, runner=runner)
+    assert [r.index for r in result.results] == [1, 6]
+    assert result.errors == {
+        2: "Credit balance is too low",
+        3: "claude timed out after 0.2s",
+        4: "could not start claude: FileNotFoundError",
+        5: "claude exited with code 0: no JSON result on stdout",
+    }
+
+
+async def test_cli_logs_never_contain_prompt_or_reply_text(caplog, fake_claude):
+    caplog.set_level("DEBUG", logger="ai_compiler")
+    wave = Wave("SECRET-PREFIX", ("item 1 SECRET-A", "item 2 SECRET-B"))
+    await run_wave(ClaudeCli(fake_claude.path), wave, concurrency=2, timeout=30)
+    assert "SECRET" not in caplog.text
+    assert "provider=claude-cli" in caplog.text and wave.prefix_sha256[:12] in caplog.text

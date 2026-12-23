@@ -70,24 +70,18 @@ MIN_SLICE_TOKENS = 256
 MAPREDUCE_MIN_SLICES = 3
 # Broadcast (several prompts over one dataset) is the designed path from this many prompts.
 BROADCAST_MIN_PROMPTS = 3
-# Broadcast needs the whole cleaned dataset in one prefix. API mode allows up to this many tokens.
+# Broadcast needs the whole cleaned dataset in one prefix, up to this many tokens.
 BROADCAST_MAX_TOKENS = 100_000
-# Subscription mode returns chunk_1 inline, and in Broadcast chunk_1 holds the whole dataset, so
-# it stays under the outer harness's MCP output cap (Claude Code truncates at ~25k tokens).
-SUBSCRIPTION_BROADCAST_MAX_TOKENS = 20_000
 # Subscription mode appends a telemetry footer from this many chunks.
 TELEMETRY_MIN_CHUNKS = 4
-# Footer cost estimate: prompt-cache price multipliers relative to base input (Anthropic's
-# published rates; OpenAI-compatible providers vary) and the usual minimum cacheable prefix
-# (model-dependent, 512-4096 tokens).
-CACHE_READ_PRICE = 0.1
-CACHE_WRITE_PRICE = 1.25
-CACHE_MIN_PREFIX_TOKENS = 1_024
 
-# --- batch_compile API workers -----------------------------------------------
+# --- batch_compile workers ---------------------------------------------------
 
 # Requests 2..N in flight at once (request 1 always runs alone first: the warm-up barrier).
+# Subscription mode starts one claude process per request, so it defaults lower.
+# WORKER_CONCURRENCY in the environment overrides either default.
 WORKER_CONCURRENCY = 8
+CLI_CONCURRENCY = 4
 # Retries per request for 429 / 5xx / transport errors, with exponential backoff.
 WORKER_MAX_RETRIES = 4
 WORKER_BACKOFF_BASE_SECONDS = 1.0
@@ -101,7 +95,9 @@ ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5"
 OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 # Bearer token sent when only WORKER_BASE_URL is set (local routers usually ignore it).
 LOCAL_BEARER_TOKEN = "sk-local"
-DEFAULT_WAVE_DIR = ".ai_compiler/waves"
+# Subscription mode: headless Claude Code workers on the CLI's own login.
+CLI_PROVIDER = "claude-cli"
+CLI_DEFAULT_MODEL = "haiku"
 
 
 @dataclass(frozen=True)
@@ -109,24 +105,32 @@ class WorkerSettings:
     """How ``batch_compile`` executes, resolved from the environment at call time."""
 
     execution: str  # "api" or "subscription"
-    wave_dir: str
-    provider: str | None = None  # "anthropic" or "openai" (OpenAI-compatible), api mode only
-    base_url: str | None = None
-    api_key: str | None = None
+    provider: str  # "anthropic", "openai" (OpenAI-compatible) or "claude-cli" (subscription)
+    concurrency: int
     model: str | None = None  # None: WORKER_MODEL unset on a provider with no default
+    base_url: str | None = None  # api mode only
+    api_key: str | None = None  # api mode only
 
 
 def worker_settings(env: dict[str, str] | None = None) -> WorkerSettings:
-    """Read WORKER_API_KEY, WORKER_BASE_URL, WORKER_MODEL, WORKER_PROVIDER and WAVE_DIR.
+    """Read WORKER_API_KEY, WORKER_BASE_URL, WORKER_MODEL, WORKER_PROVIDER and WORKER_CONCURRENCY.
 
-    API mode whenever WORKER_API_KEY or WORKER_BASE_URL is set; subscription mode otherwise.
+    API mode whenever WORKER_API_KEY or WORKER_BASE_URL is set; otherwise subscription mode,
+    which runs the same wave through headless ``claude`` processes.
     """
     env = os.environ if env is None else env
     get = lambda name: (env.get(name) or "").strip() or None  # noqa: E731 - blank means unset
     api_key, base_url, model = get("WORKER_API_KEY"), get("WORKER_BASE_URL"), get("WORKER_MODEL")
-    wave_dir = get("WAVE_DIR") or DEFAULT_WAVE_DIR
+    concurrency = get("WORKER_CONCURRENCY")
+    if concurrency is not None and not (concurrency.isdigit() and int(concurrency) >= 1):
+        raise ValueError(f"WORKER_CONCURRENCY must be a whole number of at least 1, got {concurrency!r}")
     if api_key is None and base_url is None:
-        return WorkerSettings(execution="subscription", wave_dir=wave_dir)
+        return WorkerSettings(
+            execution="subscription",
+            provider=CLI_PROVIDER,
+            concurrency=int(concurrency or CLI_CONCURRENCY),
+            model=model or CLI_DEFAULT_MODEL,
+        )
 
     provider = (get("WORKER_PROVIDER") or "").lower() or None
     if provider not in (None, "anthropic", "openai"):
@@ -143,11 +147,11 @@ def worker_settings(env: dict[str, str] | None = None) -> WorkerSettings:
         model = ANTHROPIC_DEFAULT_MODEL
     return WorkerSettings(
         execution="api",
-        wave_dir=wave_dir,
         provider=provider,
+        concurrency=int(concurrency or WORKER_CONCURRENCY),
+        model=model,
         base_url=base_url,
         api_key=api_key or LOCAL_BEARER_TOKEN,
-        model=model,
     )
 
 

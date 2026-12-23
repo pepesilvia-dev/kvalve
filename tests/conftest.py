@@ -1,6 +1,7 @@
 import csv
 import json
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -97,3 +98,65 @@ def make_pdf(pages: list[str]) -> bytes:
         out += f"{offset:010d} 00000 n \n".encode()
     out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
     return bytes(out)
+
+
+FAKE_CLAUDE = r"""#!{python}
+# Stand-in for `claude -p`: records how it was called, then answers like --output-format json.
+import hashlib, json, os, re, stat, sys
+
+argv = sys.argv[1:]
+prefix_file = argv[argv.index("--system-prompt-file") + 1]
+prefix = open(prefix_file, encoding="utf-8", newline="").read()
+suffix = sys.stdin.read()
+index = int(re.match(r'<(?:slice|question) index="(\d+)"|item (\d+)', suffix).group(1, 2)[0] or suffix.split()[1])
+record = {{
+    "argv": argv,
+    "index": index,
+    "prefix_sha256": hashlib.sha256(prefix.encode()).hexdigest(),
+    "prefix_mode": stat.S_IMODE(os.stat(prefix_file).st_mode),
+    "prefix_file": prefix_file,
+    "cwd": os.getcwd(),
+    "disabled": os.environ.get("AI_COMPILER_DISABLED"),
+}}
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(record) + "\n")
+fail = os.environ.get("FAKE_CLAUDE_FAIL", "")
+if fail == "crash" or fail == str(index):
+    sys.stderr.write("boom: not logged in\n")
+    sys.exit(3)
+first = index == 1
+print(json.dumps({{
+    "type": "result",
+    "is_error": False,
+    "result": json.dumps({{"seen": [index]}}),
+    "stop_reason": "end_turn",
+    "total_cost_usd": 0.001,
+    "usage": {{
+        "input_tokens": 2,
+        "cache_creation_input_tokens": 5000 if first else 600,
+        "cache_read_input_tokens": 0 if first else 4400,
+        "output_tokens": 4,
+    }},
+}}))
+"""
+
+
+@pytest.fixture
+def fake_claude(tmp_path: Path):
+    """An executable that behaves like ``claude -p --output-format json``; ``.calls()`` lists its runs."""
+    directory = tmp_path / "fake-cli"
+    directory.mkdir()
+    script = directory / "claude"
+    script.write_text(FAKE_CLAUDE.format(python=sys.executable), encoding="utf-8")
+    script.chmod(0o755)
+
+    class Fake:
+        path = str(script)
+
+        @staticmethod
+        def calls() -> list[dict]:
+            log = directory / "calls.jsonl"
+            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    return Fake

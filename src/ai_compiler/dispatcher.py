@@ -7,15 +7,26 @@ A ``Wave`` is one shared prefix plus N suffixes. ``run_wave`` sends request 1 al
 it (the warm-up barrier, which writes the prefix into the provider's KV cache), then sends
 requests 2..N concurrently under a semaphore while that cache is hot.
 
+Two transports share that barrier:
+
+- ``Endpoint``: HTTP, against the Anthropic Messages API or an OpenAI-compatible endpoint.
+- ``ClaudeCli``: one headless ``claude -p`` process per request, on the CLI's own login. The
+  prefix is the system prompt (``--system-prompt-file``) and the suffix arrives on stdin.
+
 Every request is single-turn, with no tool definitions: a system prefix and one user message.
 Logs carry only hashes, token counts, and cache telemetry, never prompt or response text.
 """
 
 import asyncio
+import glob
 import hashlib
 import json
 import logging
+import os
 import random
+import re
+import shutil
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -149,6 +160,7 @@ class WorkerResult:
     output_tokens: int
     attempts: int
     seconds: float
+    cost_usd: float | None = None  # only the claude-cli transport reports one
 
 
 class WorkerError(Exception):
@@ -286,6 +298,173 @@ def _log_result(wave: Wave, r: WorkerResult) -> None:
     )
 
 
+# --- claude-cli adapter --------------------------------------------------------------
+
+CLI_PATH_ENV = "CLAUDE_CLI_PATH"
+# The VS Code extension ships the CLI here without putting it on PATH.
+_VSCODE_CLI_GLOB = ".vscode-server/extensions/anthropic.claude-code-*/resources/native-binary/claude"
+_VSCODE_VERSION = re.compile(r"anthropic\.claude-code-(\d+(?:\.\d+)*)")
+
+
+def _is_executable(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _extension_version(path: str) -> tuple[int, ...]:
+    match = _VSCODE_VERSION.search(path)
+    return tuple(int(part) for part in match.group(1).split(".")) if match else ()
+
+
+def find_claude_cli(env: dict[str, str] | None = None) -> str | None:
+    """Locate the ``claude`` binary: CLAUDE_CLI_PATH, then PATH, then the newest VS Code extension.
+
+    CLAUDE_CLI_PATH, when set, is the only candidate: a wrong value is reported, not papered over.
+    """
+    env = os.environ if env is None else env
+    explicit = (env.get(CLI_PATH_ENV) or "").strip()
+    if explicit:
+        path = os.path.expanduser(explicit)
+        return path if _is_executable(path) else None
+    on_path = shutil.which("claude", path=env.get("PATH"))
+    if on_path:
+        return on_path
+    home = env.get("HOME") or os.path.expanduser("~")
+    bundled = [p for p in glob.glob(os.path.join(home, _VSCODE_CLI_GLOB)) if _is_executable(p)]
+    return max(bundled, key=_extension_version, default=None)
+
+
+@dataclass(frozen=True)
+class ClaudeCli:
+    """Headless Claude Code as a worker transport: no tools, no MCP servers, no settings, no session."""
+
+    path: str
+    model: str = "haiku"
+
+    provider = "claude-cli"
+
+    def argv(self, prefix_file: str) -> list[str]:
+        return [
+            self.path,
+            "-p",
+            "--system-prompt-file", prefix_file,
+            "--tools", "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--setting-sources", "",
+            "--disable-slash-commands",
+            "--permission-mode", "dontAsk",
+            "--model", self.model,
+            "--output-format", "json",
+        ]  # fmt: skip
+
+    def env(self, base: dict[str, str] | None = None) -> dict[str, str]:
+        env = dict(os.environ if base is None else base)
+        env["AI_COMPILER_DISABLED"] = "1"  # the worker must never run this project's read guard
+        return env
+
+
+# ``(argv, stdin, env, cwd) -> (exit code, stdout, stderr)``
+CliRunner = Callable[[list[str], bytes, dict[str, str], str], Awaitable[tuple[int, bytes, bytes]]]
+
+
+async def run_cli_process(argv: list[str], stdin: bytes, env: dict[str, str], cwd: str) -> tuple[int, bytes, bytes]:
+    """Run one process to completion; it is killed if the caller is cancelled or times out."""
+    process = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+        cwd=cwd,
+    )
+    try:
+        stdout, stderr = await process.communicate(stdin)
+    except BaseException:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+        raise
+    return process.returncode or 0, stdout, stderr
+
+
+def parse_cli_output(stdout: bytes) -> dict[str, Any]:
+    """The result object of ``claude -p --output-format json``. Raises ``ValueError`` if absent."""
+    data = json.loads(stdout.decode("utf-8"))
+    if isinstance(data, list):  # verbose output is the event list; the result event comes last
+        data = next((e for e in reversed(data) if isinstance(e, dict) and e.get("type") == "result"), None)
+    if not isinstance(data, dict) or not isinstance(data.get("result", ""), str):
+        raise ValueError("no result object")
+    return data
+
+
+def _clip(message: str, limit: int = 300) -> str:
+    message = " ".join(message.split())
+    return message if len(message) <= limit else message[: limit - 1] + "…"
+
+
+async def call_cli(
+    cli: ClaudeCli,
+    wave: Wave,
+    index: int,
+    prefix_file: str,
+    cwd: str,
+    timeout: float,
+    runner: CliRunner,
+) -> WorkerResult:
+    """One single-turn ``claude -p`` call. Not retried here: the CLI retries API errors itself."""
+    started = time.monotonic()
+    stdin = wave.suffixes[index - 1].encode("utf-8")
+    try:
+        code, stdout, stderr = await asyncio.wait_for(runner(cli.argv(prefix_file), stdin, cli.env(), cwd), timeout)
+    except TimeoutError:
+        logger.warning("worker idx=%d cli timeout", index)
+        raise WorkerError(index, f"claude timed out after {timeout:g}s") from None
+    except OSError as e:
+        raise WorkerError(index, f"could not start claude: {type(e).__name__}") from None
+    try:
+        data = parse_cli_output(stdout)
+    except ValueError:  # includes JSON and Unicode decode errors
+        logger.warning("worker idx=%d cli exit=%d without a result", index, code)
+        detail = _clip(stderr.decode("utf-8", "replace")) or "no JSON result on stdout"
+        raise WorkerError(index, f"claude exited with code {code}: {detail}") from None
+    if data.get("is_error"):
+        status = data.get("api_error_status")
+        logger.warning("worker idx=%d cli error status=%s", index, status)
+        raise WorkerError(
+            index,
+            _clip(data.get("result") or str(data.get("subtype") or "claude reported an error")),
+            status=status if isinstance(status, int) else None,
+        )
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    cost = data.get("total_cost_usd")
+    result = WorkerResult(
+        index,
+        data.get("result") or "",
+        data.get("stop_reason"),
+        usage.get("input_tokens") or 0,
+        usage.get("cache_read_input_tokens") or 0,
+        usage.get("cache_creation_input_tokens") or 0,
+        usage.get("output_tokens") or 0,
+        1,
+        time.monotonic() - started,
+        float(cost) if isinstance(cost, (int, float)) else None,
+    )
+    _log_result(wave, result)
+    return result
+
+
+def _write_prefix_file(directory: str, prefix: str) -> str:
+    """Write the prefix owner-only (0600), byte for byte, and return its path."""
+    path = os.path.join(directory, "prefix.txt")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+        f.write(prefix)
+    return path
+
+
 # --- the wave ------------------------------------------------------------------------
 
 
@@ -312,22 +491,32 @@ class WaveResult:
         return sum(r.output_tokens for r in self.results)
 
     @property
+    def cost_usd(self) -> float | None:
+        costs = [r.cost_usd for r in self.results if r.cost_usd is not None]
+        return sum(costs) if costs else None
+
+    @property
     def cache_hit_rate(self) -> float:
         total = self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
         return round(self.cache_read_tokens / total, 4) if total else 0.0
 
 
 async def run_wave(
-    endpoint: Endpoint,
+    endpoint: Endpoint | ClaudeCli,
     wave: Wave,
     *,
     concurrency: int,
-    retry: RetryPolicy,
     timeout: float,
+    retry: RetryPolicy | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     sleep: Sleep = asyncio.sleep,
+    runner: CliRunner | None = None,
 ) -> WaveResult:
-    """Warm-up barrier, then concurrent fan-out. Raises ``WarmupError`` if request 1 fails."""
+    """Warm-up barrier, then concurrent fan-out. Raises ``WarmupError`` if request 1 fails.
+
+    ``retry``, ``transport`` and ``sleep`` apply to an HTTP ``Endpoint``; ``runner`` replaces the
+    process launcher of a ``ClaudeCli``.
+    """
     if concurrency < 1:
         raise ValueError("concurrency must be at least 1")
     n = len(wave.suffixes)
@@ -341,25 +530,27 @@ async def run_wave(
         concurrency,
     )
     started = time.monotonic()
-    limits = httpx.Limits(max_connections=concurrency + 1, max_keepalive_connections=concurrency + 1)
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(timeout, connect=min(timeout, 15.0)), limits=limits, transport=transport
-    ) as client:
-        # 1. Warm-up barrier: request 1 alone, awaited, so the prefix is in the KV cache.
+    if isinstance(endpoint, ClaudeCli):
+        # The prefix is written once per wave and every worker reads the same file. Workers run
+        # inside the private directory so the CLI finds no project instructions or settings there.
+        workdir = tempfile.mkdtemp(prefix="ai-compiler-wave-")  # 0700
         try:
-            first = await call_worker(client, endpoint, wave, 1, retry, sleep)
-        except WorkerError as e:
-            logger.error("wave batch=%s warm-up failed status=%s; fan-out aborted", wave.batch_id, e.status)
-            raise WarmupError(1, str(e).removeprefix("request 1: "), status=e.status, attempts=e.attempts) from e
-
-        # 2. Fan out 2..N while the cache is hot.
-        semaphore = asyncio.Semaphore(concurrency)
-
-        async def guarded(index: int) -> WorkerResult:
-            async with semaphore:
-                return await call_worker(client, endpoint, wave, index, retry, sleep)
-
-        rest = await asyncio.gather(*(guarded(i) for i in range(2, n + 1)), return_exceptions=True)
+            prefix_file = _write_prefix_file(workdir, wave.prefix)
+            run = runner or run_cli_process
+            first, rest = await _barrier(
+                wave, lambda i: call_cli(endpoint, wave, i, prefix_file, workdir, timeout, run), concurrency
+            )
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+    else:
+        retry = retry or RetryPolicy()
+        limits = httpx.Limits(max_connections=concurrency + 1, max_keepalive_connections=concurrency + 1)
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout, connect=min(timeout, 15.0)), limits=limits, transport=transport
+        ) as client:
+            first, rest = await _barrier(
+                wave, lambda i: call_worker(client, endpoint, wave, i, retry, sleep), concurrency
+            )
 
     result = WaveResult(results=[first], seconds=time.monotonic() - started)
     for outcome in rest:
@@ -382,3 +573,25 @@ async def run_wave(
         result.seconds,
     )
     return result
+
+
+async def _barrier(
+    wave: Wave, call: Callable[[int], Awaitable[WorkerResult]], concurrency: int
+) -> tuple[WorkerResult, list[WorkerResult | BaseException]]:
+    """Request 1 alone, then requests 2..N under a semaphore. Returns ``(first, outcomes of 2..N)``."""
+    # 1. Warm-up barrier: request 1 alone, awaited, so the prefix is in the KV cache.
+    try:
+        first = await call(1)
+    except WorkerError as e:
+        logger.error("wave batch=%s warm-up failed status=%s; fan-out aborted", wave.batch_id, e.status)
+        raise WarmupError(1, str(e).removeprefix("request 1: "), status=e.status, attempts=e.attempts) from e
+
+    # 2. Fan out 2..N while the cache is hot.
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def guarded(index: int) -> WorkerResult:
+        async with semaphore:
+            return await call(index)
+
+    rest = await asyncio.gather(*(guarded(i) for i in range(2, len(wave.suffixes) + 1)), return_exceptions=True)
+    return first, rest

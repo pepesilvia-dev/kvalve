@@ -35,17 +35,18 @@ async def test_dataset_errors_reach_the_model(tmp_path):
     assert "path not found" in result.content[0].text
 
 
-async def test_batch_compile_subscription_mode_end_to_end(monkeypatch, tmp_path):
-    for name in ("WORKER_API_KEY", "WORKER_BASE_URL", "WORKER_MODEL", "WORKER_PROVIDER"):
+async def test_batch_compile_subscription_mode_end_to_end(monkeypatch, fake_claude):
+    for name in ("WORKER_API_KEY", "WORKER_BASE_URL", "WORKER_MODEL", "WORKER_PROVIDER", "WORKER_CONCURRENCY"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("WAVE_DIR", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CLI_PATH", fake_claude.path)
     args = {"path": str(FIXTURES / "customers.csv"), "prompts": ["a", "b", "c"]}
     async with Client(mcp) as client:
         result = await client.call_tool("batch_compile", args)
     assert not result.is_error
-    header = json.loads(result.content[0].text.split("\n\n", 1)[0])
-    assert header["execution"] == "subscription" and header["mode"] == "broadcast"
-    assert all(path.startswith(str(tmp_path)) for path in header["manifest"])
+    payload = json.loads(result.content[0].text)
+    assert payload["execution"] == "subscription" and payload["mode"] == "broadcast"
+    assert [r["output"] for r in payload["results"]] == [{"seen": [1]}, {"seen": [2]}, {"seen": [3]}]
+    assert len(fake_claude.calls()) == 3
 
 
 async def test_batch_compile_errors_reach_the_model():

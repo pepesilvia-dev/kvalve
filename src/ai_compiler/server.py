@@ -46,11 +46,10 @@ BATCH_DESCRIPTION = (
     "record is cleaned and token-packed locally, then routed: one prompt -> MapReduce (the prompt "
     "is a fixed rubric applied to each data slice; JSON replies are merged into one 'result'); "
     "two or more prompts -> Broadcast (the whole cleaned dataset is the fixed prefix, one answer per "
-    f"prompt in 'results'; needs the cleaned data under {config.SUBSCRIPTION_BROADCAST_MAX_TOKENS:,} "
-    f"tokens, or {config.BROADCAST_MAX_TOKENS:,} with a worker API). output_schema (a JSON Schema) "
-    "fixes the shape of every reply. With a worker API configured, returns the merged results. "
-    "Otherwise writes chunk files, returns chunk_1 inline plus the paths of the other chunks, and "
-    "'next' says how to process them."
+    f"prompt in 'results'; needs the cleaned data under {config.BROADCAST_MAX_TOKENS:,} tokens). "
+    "output_schema (a JSON Schema) fixes the shape of every reply. The workers run inside this "
+    "call and it returns the finished, merged results: do not read the dataset or start "
+    "subagents for it afterwards. Chunks that failed are listed under 'failed'."
 )
 
 

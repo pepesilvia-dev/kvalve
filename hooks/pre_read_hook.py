@@ -13,8 +13,9 @@ It denies two kinds of tool call when they would dump a large data file into con
 
 A denial tells the agent to call the ai-compiler MCP tools (``inspect_dataset`` or
 ``batch_compile``) instead. Everything else passes through untouched: code and config files,
-small files, missing paths (so the tool reports its own error), directories, and the wave
-files that ``batch_compile`` writes in subscription mode for subagents to read.
+small files, missing paths (so the tool reports its own error), directories, and the
+``tool-results/`` files where Claude Code itself spills oversized tool output (those hold
+output the agent already produced, and it is told to read them back).
 
 The hook fails open: unparseable input or an unexpected error allows the call. It never
 writes the payload anywhere. Setting ``AI_COMPILER_DISABLED=1`` in Claude Code's environment
@@ -41,7 +42,6 @@ DUMP_COMMANDS = frozenset({"cat", "head", "tail", "jq", "less", "more"})
 WRAPPERS = frozenset({"sudo", "command", "builtin", "exec", "time", "nice", "nohup", "env"})
 
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_WAVE_CHUNK = re.compile(r"^chunk_\d+\.txt$")
 _PUNCTUATION = "();<>|&\n"
 _OTHER_FD_REDIRECT = re.compile(r"(?<!\S)[02-9]>>?(?:&\d+|\s*[^\s;&|()<>]+)")
 _STDOUT_FD_REDIRECT = re.compile(r"(?<!\S)1>")
@@ -55,14 +55,14 @@ def resolve(path: str, cwd: str) -> str:
     return os.path.normpath(path if os.path.isabs(path) else os.path.join(cwd, path))
 
 
-def is_wave_file(path: str) -> bool:
-    """A chunk or manifest that batch_compile wrote in subscription mode, meant to be read."""
-    name, parent = os.path.basename(path), os.path.dirname(path)
-    if not (_WAVE_CHUNK.match(name) or name == "manifest.json"):
+def is_tool_result(path: str) -> bool:
+    """A spilled tool output: ``<config dir>/projects/<project>/.../tool-results/<file>``."""
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+    projects = os.path.realpath(os.path.join(config_dir, "projects"))
+    real = os.path.realpath(path)
+    if not real.startswith(projects + os.sep):
         return False
-    return os.path.isfile(os.path.join(parent, "manifest.json")) and os.path.isfile(
-        os.path.join(parent, "chunk_1.txt")
-    )
+    return "tool-results" in os.path.relpath(os.path.dirname(real), projects).split(os.sep)
 
 
 def oversized_data_file(path: str) -> int | None:
@@ -74,7 +74,7 @@ def oversized_data_file(path: str) -> int | None:
     if os.path.splitext(path)[1].lower() not in DATA_EXTENSIONS:
         return None
     size = os.path.getsize(path)
-    if size <= MAX_BYTES or is_wave_file(path):
+    if size <= MAX_BYTES or is_tool_result(path):
         return None
     return size
 
