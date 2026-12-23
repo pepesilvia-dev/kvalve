@@ -9,7 +9,6 @@ Contract: ``Profile.text`` is set if and only if ``tokens_exact`` is true.
 """
 
 import json
-import os
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -23,14 +22,16 @@ from pypdf import PdfReader
 from ai_compiler import config
 from ai_compiler.cleaners import (
     clean_frame,
+    decode_bytes,
     dumps_compact,
+    find_records,
     html_to_text,
     is_empty,
     normalize_text,
     parse_email,
     prune_json,
 )
-from ai_compiler.formats import detect_format
+from ai_compiler.formats import list_dataset_files
 from ai_compiler.tokens import count_tokens
 
 
@@ -69,13 +70,6 @@ def profile_file(path: Path, fmt: str) -> Profile:
 
 
 # --- helpers -----------------------------------------------------------------------
-
-
-def _decode(data: bytes) -> str:
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return data.decode("cp1252", errors="replace")
 
 
 def _read_head(path: Path, limit: int) -> bytes:
@@ -122,22 +116,6 @@ def _json_schema(records: list[Any]) -> dict[str, str]:
     return {k: "|".join(sorted(t)) + ("?" if present[k] < len(sample) else "") for k, t in types.items()}
 
 
-def _find_records(data: Any) -> tuple[list[Any], str | None]:
-    """Locate the record list: a top-level array, or the largest array of objects under a top-level key."""
-    if isinstance(data, list):
-        return data, None
-    if isinstance(data, dict):
-        candidates = [
-            (k, v)
-            for k, v in data.items()
-            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v[:50])
-        ]
-        if candidates:
-            key, records = max(candidates, key=lambda kv: len(kv[1]))
-            return records, key
-    return ([] if is_empty(data) else [data]), None
-
-
 def _records_text(records: list[Any]) -> str:
     return "\n".join(dumps_compact(r) for r in records)
 
@@ -146,7 +124,7 @@ def _profile_json(path: Path, size: int) -> Profile:
     if size > config.FULL_SCAN_MAX_BYTES:
         return _profile_large_json(path, size)
     try:
-        data = json.loads(_decode(path.read_bytes()))
+        data = json.loads(decode_bytes(path.read_bytes()))
     except json.JSONDecodeError as e:
         if e.msg == "Extra data":  # several top-level values: it's really JSON Lines
             profile = _profile_jsonl(path, size)
@@ -154,7 +132,7 @@ def _profile_json(path: Path, size: int) -> Profile:
             return profile
         raise DatasetError(f"invalid JSON: {e.msg} (line {e.lineno}, column {e.colno})") from None
     cleaned = prune_json(data)
-    records, key = _find_records(cleaned)
+    records, key = find_records(cleaned)
     text = _records_text(cleaned) if isinstance(cleaned, list) else ("" if is_empty(cleaned) else dumps_compact(cleaned))
     return Profile(
         format="json",
@@ -190,10 +168,10 @@ def _profile_large_json(path: Path, size: int) -> Profile:
             )
     if head.startswith("{") and size <= config.JSON_OBJECT_MAX_BYTES:
         try:
-            data = json.loads(_decode(path.read_bytes()))
+            data = json.loads(decode_bytes(path.read_bytes()))
         except json.JSONDecodeError as e:
             raise DatasetError(f"invalid JSON: {e.msg} (line {e.lineno}, column {e.colno})") from None
-        records, key = _find_records(data)
+        records, key = find_records(data)
         sample = [c for c in (prune_json(r) for r in records[: config.SAMPLE_RECORDS]) if not is_empty(c)]
         notes = [f"records under top-level key '{key}'"] if key else []
         return Profile(
@@ -244,7 +222,7 @@ def _profile_jsonl(path: Path, size: int) -> Profile:
     data = path.read_bytes() if exact else _head_lines(path)
     records: list[Any] = []
     invalid = 0
-    for line in _decode(data).split("\n"):
+    for line in decode_bytes(data).split("\n"):
         if not line.strip():
             continue
         try:
@@ -352,7 +330,7 @@ _TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 def _profile_html(path: Path, size: int) -> Profile:
     exact = size <= config.FULL_SCAN_MAX_BYTES
     data = path.read_bytes() if exact else _read_head(path, config.SAMPLE_BYTES)
-    raw = _decode(data) if exact else data.decode("utf-8", errors="ignore")
+    raw = decode_bytes(data) if exact else data.decode("utf-8", errors="ignore")
     text = html_to_text(raw)
     tokens = count_tokens(text)
     title = _TITLE.search(raw)
@@ -373,7 +351,7 @@ def _profile_html(path: Path, size: int) -> Profile:
 def _profile_txt(path: Path, size: int) -> Profile:
     exact = size <= config.FULL_SCAN_MAX_BYTES
     data = path.read_bytes() if exact else _head_lines(path)
-    text = normalize_text(_decode(data))
+    text = normalize_text(decode_bytes(data))
     tokens = count_tokens(text)
     lines = sum(1 for line in text.split("\n") if line.strip())
     return Profile(
@@ -429,29 +407,8 @@ def _profile_pdf(path: Path, size: int) -> Profile:
 # --- directories -------------------------------------------------------------------
 
 
-def _list_dataset_files(root: Path) -> tuple[list[tuple[Path, str]], int]:
-    """Supported files under ``root`` in deterministic order, skipping hidden entries."""
-    files: list[tuple[Path, str]] = []
-    skipped = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-        for name in sorted(filenames):
-            if name.startswith("."):
-                continue
-            file_path = Path(dirpath) / name
-            try:
-                fmt = detect_format(file_path)
-            except OSError:
-                fmt = None
-            if fmt is None:
-                skipped += 1
-            else:
-                files.append((file_path, fmt))
-    return files, skipped
-
-
 def _profile_directory(root: Path) -> Profile:
-    files, skipped = _list_dataset_files(root)
+    files, skipped = list_dataset_files(root)
     if not files:
         raise DatasetError("directory contains no supported dataset files")
 

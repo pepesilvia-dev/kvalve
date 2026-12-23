@@ -1,5 +1,6 @@
 """Dataset format detection: by extension first, then by sniffing the file head."""
 
+import os
 import re
 from pathlib import Path
 
@@ -34,6 +35,28 @@ def detect_format(path: Path) -> str | None:
     if fmt is not None:
         return fmt
     return _sniff(path)
+
+
+def list_dataset_files(root: Path) -> tuple[list[tuple[Path, str]], int]:
+    """Supported files under ``root`` as ``(path, format)`` in deterministic order, skipping hidden
+    entries. Also returns how many unsupported files were skipped."""
+    files: list[tuple[Path, str]] = []
+    skipped = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for name in sorted(filenames):
+            if name.startswith("."):
+                continue
+            file_path = Path(dirpath) / name
+            try:
+                fmt = detect_format(file_path)
+            except OSError:
+                fmt = None
+            if fmt is None:
+                skipped += 1
+            else:
+                files.append((file_path, fmt))
+    return files, skipped
 
 
 def _sniff(path: Path) -> str | None:

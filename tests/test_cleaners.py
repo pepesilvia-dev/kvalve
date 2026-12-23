@@ -12,6 +12,10 @@ class TestNormalizeText:
     def test_keeps_indentation_by_default(self):
         assert normalize_text("def f():\n    return  1  ") == "def f():\n    return 1"
 
+    def test_whitespace_only_lines_are_blank(self):
+        assert normalize_text("   \n\n") == ""
+        assert normalize_text("a\n  \t \n\n   \nb") == "a\n\nb"
+
     def test_collapse_indent(self):
         assert normalize_text("   a   b\n\t c", collapse_indent=True) == "a b\nc"
 

@@ -19,6 +19,15 @@ from bs4 import BeautifulSoup, Comment
 
 # --- plain text ----------------------------------------------------------------
 
+
+def decode_bytes(data: bytes) -> str:
+    """UTF-8 (BOM stripped), falling back to cp1252 for legacy files."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
 # Zero-width / bidi / BOM characters and C0 controls other than \t and \n.
 _INVISIBLE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​-‏‪-‮⁠﻿­]")
 _INLINE_SPACE = re.compile(r"[ \t  -   　]+")
@@ -39,7 +48,8 @@ def normalize_text(text: str, *, collapse_indent: bool = False) -> str:
             line = _INLINE_SPACE.sub(" ", line).strip()
         else:
             indent_len = len(line) - len(line.lstrip(" \t"))
-            line = line[:indent_len] + _INLINE_SPACE.sub(" ", line[indent_len:]).rstrip()
+            rest = _INLINE_SPACE.sub(" ", line[indent_len:]).rstrip()
+            line = line[:indent_len] + rest if rest else ""  # whitespace-only lines are blank
         lines.append(line)
     return _BLANK_RUNS.sub("\n\n", "\n".join(lines)).strip("\n")
 
@@ -115,6 +125,26 @@ def is_empty(value: Any) -> bool:
     return value is None or (isinstance(value, (str, list, dict)) and not value)
 
 
+def find_records(data: Any) -> tuple[list[Any], str | None]:
+    """Locate the record list: a top-level array, or the largest array of objects under a top-level key.
+
+    Returns ``(records, key)``; ``key`` is the top-level key the records sit under, if any. Anything
+    else is a single record (or none, if empty).
+    """
+    if isinstance(data, list):
+        return data, None
+    if isinstance(data, dict):
+        candidates = [
+            (k, v)
+            for k, v in data.items()
+            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v[:50])
+        ]
+        if candidates:
+            key, records = max(candidates, key=lambda kv: len(kv[1]))
+            return records, key
+    return ([] if is_empty(data) else [data]), None
+
+
 def dumps_compact(value: Any) -> str:
     """Compact, deterministic-for-equal-input JSON (key order preserved, no ASCII escaping)."""
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -152,12 +182,16 @@ class ParsedEmail:
     body_source: str  # "plain", "html", or "none"
     attachments: list[dict[str, Any]] = field(default_factory=list)
 
-    def to_text(self) -> str:
+    def header_text(self) -> str:
+        """Kept headers plus an attachment listing, one per line (empty if there are none)."""
         lines = [f"{k}: {v}" for k, v in self.headers.items()]
         if self.attachments:
             listed = ", ".join(f"{a['filename']} ({a['content_type']}, {a['size_bytes']} B)" for a in self.attachments)
             lines.append(f"Attachments: {listed}")
-        return "\n".join(lines) + ("\n\n" + self.body if self.body else "")
+        return "\n".join(lines)
+
+    def to_text(self) -> str:
+        return self.header_text() + ("\n\n" + self.body if self.body else "")
 
 
 def parse_email(raw: bytes) -> ParsedEmail:

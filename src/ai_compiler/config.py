@@ -36,6 +36,32 @@ PDF_SAMPLE_PAGES = 20
 DIR_MAX_PROFILED_FILES = 50
 DIR_MIN_PROFILED_FILES = 8
 
+# --- batch_compile slicing (packer) ------------------------------------------
+
+# Default token budget per slice, used for medium-length records.
+DEFAULT_SLICE_TOKENS = 8_000
+
+# At most this many records (rows, objects, messages, documents) share one slice: medium and
+# long tiers use MAX_RECORDS_PER_SLICE; the dense tier uses DENSE_MAX_RECORDS_PER_SLICE so that
+# short rows fill the DENSE_SLICE_TOKENS budget instead of fanning out into tiny slices.
+MAX_RECORDS_PER_SLICE = 25
+DENSE_MAX_RECORDS_PER_SLICE = 100
+
+# Auto-tuning by record density (median cleaned tokens per record):
+#   median <= DENSE_RECORD_TOKENS          -> DENSE_SLICE_TOKENS (dense short records),
+#                                             up to DENSE_MAX_RECORDS_PER_SLICE records
+#   median <= LONG_RECORD_TOKENS           -> DEFAULT_SLICE_TOKENS (medium records)
+#   median >  LONG_RECORD_TOKENS           -> room for NARRATIVE_RECORDS_PER_SLICE typical records,
+#                                             rounded up to 1k, capped at NARRATIVE_SLICE_TOKENS
+DENSE_SLICE_TOKENS = 4_000
+NARRATIVE_SLICE_TOKENS = 18_000
+DENSE_RECORD_TOKENS = 160
+LONG_RECORD_TOKENS = DEFAULT_SLICE_TOKENS // 2
+NARRATIVE_RECORDS_PER_SLICE = 2
+
+# Smallest slice_tokens override accepted (headers and labels need room).
+MIN_SLICE_TOKENS = 256
+
 # --- tokenizer ---------------------------------------------------------------
 
 # tiktoken encoding used for counting. o200k_base is a reasonable proxy for modern
