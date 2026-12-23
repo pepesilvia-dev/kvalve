@@ -17,7 +17,8 @@ small files, missing paths (so the tool reports its own error), directories, and
 files that ``batch_compile`` writes in subscription mode for subagents to read.
 
 The hook fails open: unparseable input or an unexpected error allows the call. It never
-writes the payload anywhere.
+writes the payload anywhere. Setting ``AI_COMPILER_DISABLED=1`` in Claude Code's environment
+turns it off.
 """
 
 from __future__ import annotations
@@ -268,6 +269,8 @@ def decide(payload: dict) -> dict | None:
 
 
 def main() -> int:
+    if os.environ.get("AI_COMPILER_DISABLED") == "1":  # escape hatch: allow everything
+        return 0
     try:
         payload = json.load(sys.stdin)
         decision = decide(payload) if isinstance(payload, dict) else None

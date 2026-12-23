@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -181,8 +182,11 @@ def test_other_tools_and_malformed_input_pass(tmp_path):
     assert hook.decide({"tool_name": "Read", "tool_input": {}}) is None
 
 
-def run_hook(stdin: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, str(HOOK)], input=stdin, capture_output=True, text=True, timeout=30)
+def run_hook(stdin: str, **env: str) -> subprocess.CompletedProcess:
+    environ = {k: v for k, v in os.environ.items() if k != "AI_COMPILER_DISABLED"} | env
+    return subprocess.run(
+        [sys.executable, str(HOOK)], input=stdin, capture_output=True, text=True, timeout=30, env=environ
+    )
 
 
 def test_process_emits_deny_json_and_exits_zero(tmp_path):
@@ -203,6 +207,18 @@ def test_process_allows_silently(tmp_path):
     event = {"tool_name": "Read", "tool_input": {"file_path": str(tmp_path / "x.json")}, "cwd": str(tmp_path)}
     proc = run_hook(json.dumps(event))
     assert proc.returncode == 0 and proc.stdout == ""
+
+
+@pytest.mark.parametrize(("value", "denied"), [("1", False), ("0", True), ("", True), ("true", True)])
+def test_ai_compiler_disabled_bypasses_the_hook(tmp_path, value, denied):
+    f = make(tmp_path / "big.json", BIG)
+    event = {"tool_name": "Read", "tool_input": {"file_path": str(f)}, "cwd": str(tmp_path)}
+    proc = run_hook(json.dumps(event), AI_COMPILER_DISABLED=value)
+    assert proc.returncode == 0
+    if denied:
+        assert_denied(json.loads(proc.stdout), f)
+    else:
+        assert proc.stdout == ""
 
 
 @pytest.mark.parametrize("stdin", ["", "not json", "[1, 2]"])

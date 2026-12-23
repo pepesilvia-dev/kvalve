@@ -74,6 +74,7 @@ The hook denies calls that would dump a large data file into the agent's context
 - **Allowed:** a `Read` with a `limit` of 200 lines or fewer (with `offset` to start anywhere, such as the end of a log), Bash commands whose stdout goes to a file (`head -n 1000 big.csv > sample.csv`), code and config files, small files, directories and missing paths (so the tool reports its own error). Subscription-mode wave files (`chunk_N.txt` and `manifest.json` in a wave directory) are also allowed, because subagents are meant to read them.
 - `head`/`tail` get no line-count exemption, because a single line of minified JSON can be megabytes.
 - If the hook gets input it cannot parse, it allows the call.
+- **Turning it off:** start Claude Code with `AI_COMPILER_DISABLED=1` set (for example `AI_COMPILER_DISABLED=1 claude`) and the hook allows every call. Only the exact value `1` counts. The hook reads the variable from Claude Code's environment, so it lasts for the whole session. Setting it in a Bash command the agent runs has no effect.
 
 To use the server from another project, register it with an absolute directory:
 
