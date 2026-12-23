@@ -54,6 +54,16 @@ That's it. With no API variables set, workers run as headless `claude -p` proces
 
 > **Fastest hook:** the hook runs on every `Read` and `Bash` call. To skip uvx's startup work, install once with `uv tool install kvalve` (or `uv tool install git+https://github.com/pepesilvia-dev/kvalve`) and use `"command": "kvalve"` (no `args`) for the server and `"command": "kvalve-hook"` for the hook.
 
+### How it works in practice
+
+> **You:** Classify every email in `enron_300.json` and flag the ones that need follow-up. Save the results to `classified.json`.
+
+1. **`kvalve-hook` denies the raw read.** The agent's `Read` of the 312 KB file is blocked before it runs, and the denial points it at the two tools.
+2. **`inspect_dataset` returns a 268-token summary.** Format, record count, schema, two truncated samples and a token estimate, instead of 95,784 raw tokens.
+3. **`batch_compile` writes one merged file.** The cleaned emails are packed into 25 slices, run as parallel workers behind one cache warm-up request, and merged into a single `0600` JSON file. The agent gets back only the path, the record count and two sample records.
+
+The raw emails never enter the agent's context. The [head-to-head benchmark](#benchmark) measures what that saves.
+
 ### From a local clone
 
 ```bash
@@ -117,13 +127,32 @@ Codex workers start with `--ignore-user-config`, so they never load this server 
 
 ## Benchmark
 
+### Head-to-head: vanilla Claude Code vs. KValve
+
+The same task on the same 300 Enron emails, with `claude-opus-5-5` as the main agent, run once without KValve and once with it (subscription workers, `haiku`).
+
+| | Vanilla Claude Code | With KValve | Change |
+|---|---:|---:|---|
+| Tool-result text pulled into main context | 217,548 chars | 4,437 chars | **49× smaller** |
+| Peak main-agent context | 142,732 tokens | 42,675 tokens | **3.3× smaller** |
+| Main-agent API turns | 21 | 7 | **3.0× fewer** |
+| Main-agent cache-read tokens | 1,661,534 | 254,405 | **6.5× fewer** |
+| Main-agent output tokens | 20,521 | 4,119 | **5.0× fewer** |
+| Wall-clock duration | 204.8 s | 118.3 s | **1.7× faster**, including 79.1 s across 25 `haiku` workers |
+| Unique records returned | 300 / 300 | 300 / 300 | 94.0% agreement on flagged items |
+| Email body text processed | 40 bodies truncated at 1,500 chars, dropping 38% of body text | 100% of the cleaned corpus (85,018 tokens) | |
+
+Worker usage for the KValve run: 179,870 input and 67,129 output tokens, a $0.08 list-price equivalent.
+
+### Compression across datasets
+
 Three datasets, measured with KValve's own cleaner and packer (tiktoken `o200k_base` counts; timings on one WSL2 machine). "Reply" is what the agent receives from `inspect_dataset` instead of the raw file.
 
-| Dataset | Size | Raw tokens | Cleaned tokens | Slices | `inspect_dataset` reply | Local clean + pack | `batch_compile` (subscription, `haiku`) |
+| Dataset | Size | Raw tokens | Cleaned tokens | Slices | `inspect_dataset` reply | Local clean + pack | Agent run (subscription, `haiku`) |
 |---|---:|---:|---:|---:|---:|---:|---|
-| 300 emails (Enron corpus, JSON) | 312 KB | 95,784 | 85,018 (−11%) | 25 | 268 tokens (357× smaller) | 0.04 s | 25 of 25 slices merged |
-| 150 GitHub issues (messy JSON) | 372 KB | 108,467 | 101,852 (−6%) | 12 | 280 tokens (387× smaller) | 0.04 s | 12 of 12 slices merged |
-| Production incident log | 348 KB | 125,604 | 125,597 (0%) | 7 | 252 tokens (498× smaller) | 0.12 s | not run |
+| 300 emails (Enron corpus, JSON) | 312 KB | 95,784 | 85,018 (−11%) | 25 | 268 tokens (357× smaller) | 0.04 s | `batch_compile`: 25 of 25 slices merged |
+| 150 GitHub issues (messy JSON) | 372 KB | 108,467 | 101,852 (−6%) | 12 | 280 tokens (387× smaller) | 0.04 s | `batch_compile`: 12 of 12 slices merged |
+| Production incident log | 348 KB | 125,604 | 125,597 (0%) | 7 | 252 tokens (498× smaller) | 0.12 s | `inspect_dataset` → local Python script: 3,200 / 3,200 lines accounted for in 94.0 s |
 
 Each `batch_compile` run reports its own measured token, cache-read, duration and cost figures in a telemetry footer (see below).
 
@@ -170,9 +199,16 @@ Every record is cleaned, with no sampling, and the records are binned in order i
 
 A path variable that is set but does not point to an executable is reported as an error. It is never skipped in favour of the other CLI.
 
+Every mode runs the same barrier: request 1 alone to warm the KV cache, then requests 2..N concurrently, merged into one payload.
+
+<details>
+<summary><b>How each mode runs</b> (API, <code>claude-cli</code>, <code>codex-cli</code>)</summary>
+
 - **API mode:** the prefix is serialized canonically and hashed with SHA-256. Request 1 runs alone to warm the KV cache; requests 2..N then run concurrently, with exponential backoff on 429, 5xx and transport errors. The prefix carries `cache_control` on Anthropic and a `prompt_cache_key` derived from its hash on OpenAI-compatible endpoints. If request 1 fails, the batch is aborted. Failures in requests 2..N are listed under `failed`. On `api.anthropic.com`, supported models also send server-side refusal fallbacks (`fallbacks: "default"`). Workers get one turn and no tools.
 - **Subscription mode, `claude-cli`** (the default when neither `WORKER_API_KEY` nor `WORKER_BASE_URL` is set and `claude` is found): the same warm-up barrier and fan-out, run through headless Claude Code on the CLI's own login. Each request is one `claude -p` process with no tools, no MCP servers, no settings and no saved session. The prefix is written once per wave to an owner-only temporary file and passed as the system prompt (`--system-prompt-file`); the suffix goes in on stdin; the temporary directory is deleted when the wave ends. The call returns the same merged payload as API mode, with `"execution":"subscription"` and `"provider":"claude-cli"`. From 4 chunks on, a 2-line telemetry footer follows the JSON after a blank line: measured input, cache-read and output tokens, then the run shape, duration and the CLI's list-price cost estimate. The CLI retries API errors itself, so a failed worker is not retried again; it is listed under `failed`. If request 1 fails, the batch is aborted.
 - **Subscription mode, `codex-cli`** (experimental): the same barrier and payload (`"provider":"codex-cli"`), one `codex exec --json -` process per request. Each worker runs with `--ephemeral --skip-git-repo-check --ignore-user-config --sandbox read-only`, with the shell, image and web-search tools switched off, in a private temporary directory that is deleted when the wave ends. The shared prefix leads the stdin prompt, byte for byte, followed by the suffix. The footer reports Codex's measured input, cached and output tokens, and no cost estimate.
+
+</details>
 
 Logs on stderr contain only hashes, token counts and cache telemetry. Providers only cache prefixes above a minimum length (model-dependent, 512 to 4,096 tokens), so a short MapReduce rubric is usually not cached. Broadcast prefixes, which hold the whole dataset, are. In subscription mode each worker also carries Claude Code's own request overhead on top of the prefix, and `telemetry` counts only the worker's main request.
 
@@ -187,11 +223,18 @@ telemetry: ...
 claude-cli (haiku): 1 warm-up + 11 calls at concurrency 4 in 38.2s; 12 of 12 succeeded; ...
 ```
 
+The file is written atomically with `0600` permissions, and the path is checked before any worker runs.
+
+<details>
+<summary><b>File, records, failures and validation details</b></summary>
+
 - **The file:** written atomically (temporary file, then rename) with exactly `0600` permissions, whatever the umask, replacing any existing file. Missing parent directories are created, and `~` is expanded. The confirmation gives the resolved absolute path.
 - **Records:** `records_at` says where the merged records sit in the file. In Broadcast mode they are the per-prompt `results`. In MapReduce mode they are `result` itself when it is a list. When `result` is an object, they are its longest list field (the first in key order on a tie), or the object itself as one record when it has no list fields. `record_count` counts them, and `sample` holds the first 2. Sample strings are clipped to 200 characters, lists to 3 items and objects to 20 keys, so the sample keeps the record's shape at a bounded size. The file itself is never clipped.
 - **Failures:** `failed` and `unparsed` give counts when they are nonzero; the details are in the file.
 - **Telemetry:** the 2-line footer is always appended, in every execution mode and at any chunk count.
 - **Checked up front:** the path is validated before any worker runs. A directory, the dataset file itself, or a parent directory that can't be created or written is refused at no cost.
+
+</details>
 
 ## Read guard hook
 
