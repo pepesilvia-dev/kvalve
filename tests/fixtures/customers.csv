@@ -1,0 +1,6 @@
+customer_id,name,email,plan,monthly_spend,legacy_code
+1,  Ada Lovelace ,ada@example.com,pro,49.00,
+2,Grace Hopper,grace@example.com,  team  ,199.50,
+,,,,,
+3,Alan Turing,,free,0,
+4,"Hopper, Grace (billing)",billing@example.com,team,,

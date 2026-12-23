@@ -1,0 +1,63 @@
+Return-Path: <news@example.com>
+Received: from mail.example.com (mail.example.com [192.0.2.10])
+	by mx.example.org with ESMTPS id abc123
+	for <reader@example.org>; Mon, 30 Nov 2026 08:00:00 +0000
+From: Example Store <news@example.com>
+To: reader@example.org
+Subject: =?utf-8?q?Your_November_order_summary_=E2=80=94_3_items?=
+Date: Mon, 30 Nov 2026 08:00:00 +0000
+Message-ID: <20261130080000.abc123@example.com>
+X-Mailer: BulkMailer 9.1
+X-Campaign-Id: nov-2026-summary
+List-Unsubscribe: <https://example.com/unsub?u=8f3a>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="MIXED_BOUNDARY"
+
+--MIXED_BOUNDARY
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>November summary</title>
+  <style>
+    body { font-family: Arial, sans-serif; }
+    .hidden-preheader { display: none; }
+  </style>
+  <script>window.trackOpen && window.trackOpen("nov-2026");</script>
+</head>
+<body>
+  <!-- preheader: hidden from rendering, pure noise for an LLM -->
+  <div class="hidden-preheader" style="display:none; max-height:0; overflow:hidden;">Don&#39;t miss out! Open now for deals&nbsp;&zwnj;&nbsp;&zwnj;</div>
+  <table width="100%" cellpadding="0" cellspacing="0" role="presentation">
+    <tr>
+      <td><img src="https://example.com/logo.png" alt="Example Store logo" width="120"></td>
+    </tr>
+    <tr>
+      <td>
+        <h1>Hi Reader,</h1>
+        <p>Thanks for shopping with us. Here is your <strong>November</strong> order summary:</p>
+        <table>
+          <tr><th>Item</th><th>Qty</th><th>Price</th></tr>
+          <tr><td>Mechanical keyboard</td><td>1</td><td>$89.00</td></tr>
+          <tr><td>USB-C cable</td><td>2</td><td>$12.00</td></tr>
+        </table>
+        <p>Your order&nbsp;ships in&nbsp;&nbsp;2&ndash;3 business days.</p>
+        <p><a href="https://example.com/track?id=1042&amp;utm_source=email">Track your order</a></p>
+      </td>
+    </tr>
+  </table>
+  <img src="https://example.com/open.gif?u=8f3a" width="1" height="1" alt="" style="display:block">
+</body>
+</html>
+
+--MIXED_BOUNDARY
+Content-Type: text/csv; name="invoice-1042.csv"
+Content-Disposition: attachment; filename="invoice-1042.csv"
+Content-Transfer-Encoding: base64
+
+c2t1LHF0eSxwcmljZQpBLTEwMCwyLDE5Ljk5CkItMjIwLDEsNjEuMDIK
+
+--MIXED_BOUNDARY--

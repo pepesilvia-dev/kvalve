@@ -1,0 +1,42 @@
+{
+  "meta": {
+    "exported_at": "2026-11-30T09:15:00Z",
+    "source": "shop-backend",
+    "next_page": null
+  },
+  "orders": [
+    {
+      "id": 1001,
+      "customer": "  Ada Lovelace  ",
+      "status": "shipped",
+      "total": 120.5,
+      "gift": false,
+      "coupon": null,
+      "notes": "<p>Leave at the <b>front</b> door.</p><script>track()</script>",
+      "tags": [],
+      "shipping": {"carrier": "UPS", "tracking": "", "eta": null}
+    },
+    {
+      "id": 1002,
+      "customer": "Grace Hopper",
+      "status": "pending",
+      "total": 0,
+      "gift": true,
+      "coupon": "WELCOME10",
+      "notes": "",
+      "tags": ["priority"],
+      "shipping": {}
+    },
+    {
+      "id": 1003,
+      "customer": "Alan   Turing",
+      "status": "cancelled",
+      "total": 42.0,
+      "gift": false,
+      "coupon": null,
+      "notes": null,
+      "tags": ["refund", "  "],
+      "shipping": {"carrier": "DHL", "tracking": "DHL-77812", "eta": "2026-12-03"}
+    }
+  ]
+}

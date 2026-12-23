@@ -1,0 +1,21 @@
+From: Billing <billing@example.com>
+To: reader@example.org
+Subject: Receipt #1042
+Date: Tue, 01 Dec 2026 10:30:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="ALT_BOUNDARY"
+
+--ALT_BOUNDARY
+Content-Type: text/plain; charset="utf-8"
+
+Receipt #1042
+
+Total paid: $113.00
+Card ending 4242.
+
+--ALT_BOUNDARY
+Content-Type: text/html; charset="utf-8"
+
+<html><body><p style="color:#333">Receipt <b>#1042</b></p><p>Total paid: $113.00</p></body></html>
+
+--ALT_BOUNDARY--
