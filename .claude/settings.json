@@ -1,5 +1,5 @@
 {
-  "enabledMcpjsonServers": ["ai-compiler"],
+  "enabledMcpjsonServers": ["kvalve"],
   "hooks": {
     "PreToolUse": [
       {
@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/hooks/pre_read_hook.py\"",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/src/kvalve/hook.py\"",
             "timeout": 10
           }
         ]

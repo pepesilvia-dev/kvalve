@@ -1,18 +1,20 @@
 """MCP server registration: exactly two tools, ``inspect_dataset`` and ``batch_compile``."""
 
 import asyncio
+import logging
+import sys
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ai_compiler import config
-from ai_compiler.batch import BatchError, run_batch
-from ai_compiler.inspector import inspect_dataset as _inspect_dataset
-from ai_compiler.inspector import render
-from ai_compiler.profilers import DatasetError
+from kvalve import config
+from kvalve.batch import BatchError, run_batch
+from kvalve.inspector import inspect_dataset as _inspect_dataset
+from kvalve.inspector import render
+from kvalve.profilers import DatasetError
 
 mcp = MCPServer(
-    name="ai-compiler",
+    name="kvalve",
     instructions=(
         "Pre-flight data compiler. Call inspect_dataset before touching any dataset file or "
         "directory instead of reading it directly; follow its 'next' field for large data."
@@ -71,3 +73,10 @@ async def batch_compile(
 
 def run() -> None:
     mcp.run("stdio")
+
+
+def main() -> None:
+    """Console entry point (``kvalve``): serve both tools over stdio."""
+    # stdout carries the MCP stdio protocol; all logging goes to stderr.
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    run()

@@ -2,10 +2,10 @@ import json
 
 import pytest
 
-from ai_compiler import config
-from ai_compiler.inspector import inspect_dataset, render
-from ai_compiler.profilers import DatasetError
-from ai_compiler.tokens import count_tokens
+from kvalve import config
+from kvalve.inspector import inspect_dataset, render
+from kvalve.profilers import DatasetError
+from kvalve.tokens import count_tokens
 from conftest import FIXTURES, make_email, make_orders, make_pdf, write_csv, write_json
 
 

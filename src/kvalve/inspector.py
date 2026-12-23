@@ -10,11 +10,11 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from ai_compiler import config
-from ai_compiler.cleaners import dumps_compact
-from ai_compiler.formats import detect_format
-from ai_compiler.profilers import DatasetError, Profile, profile_path
-from ai_compiler.tokens import count_tokens
+from kvalve import config
+from kvalve.cleaners import dumps_compact
+from kvalve.formats import detect_format
+from kvalve.profilers import DatasetError, Profile, profile_path
+from kvalve.tokens import count_tokens
 
 logger = logging.getLogger(__name__)
 

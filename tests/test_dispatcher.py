@@ -8,7 +8,7 @@ import os
 import httpx
 import pytest
 
-from ai_compiler.dispatcher import (
+from kvalve.dispatcher import (
     ClaudeCli,
     CodexCli,
     Endpoint,
@@ -240,7 +240,7 @@ async def test_fan_out_failures_are_reported_per_request():
 
 
 async def test_logs_never_contain_prompt_or_reply_text(caplog):
-    caplog.set_level("DEBUG", logger="ai_compiler")
+    caplog.set_level("DEBUG", logger="kvalve")
 
     def handler(request):
         return httpx.Response(200, json=anthropic_reply("SECRET-REPLY"))
@@ -289,7 +289,7 @@ def test_cli_argv_isolates_the_worker():
         '--setting-sources "" --disable-slash-commands --permission-mode dontAsk --model sonnet --output-format json'
     )
     env = cli.env({"PATH": "/bin"})
-    assert env == {"PATH": "/bin", "AI_COMPILER_DISABLED": "1"}
+    assert env == {"PATH": "/bin", "KVALVE_DISABLED": "1"}
 
 
 async def test_cli_wave_runs_real_processes_behind_the_barrier_and_cleans_up(fake_claude):
@@ -366,7 +366,7 @@ async def test_cli_errors_timeouts_and_missing_binaries_are_reported_per_request
 
 
 async def test_cli_logs_never_contain_prompt_or_reply_text(caplog, fake_claude):
-    caplog.set_level("DEBUG", logger="ai_compiler")
+    caplog.set_level("DEBUG", logger="kvalve")
     wave = Wave("SECRET-PREFIX", ("item 1 SECRET-A", "item 2 SECRET-B"))
     await run_wave(ClaudeCli(fake_claude.path), wave, concurrency=2, timeout=30)
     assert "SECRET" not in caplog.text
@@ -399,7 +399,7 @@ def test_codex_argv_isolates_the_worker():
     ]  # fmt: skip
     argv = CodexCli("/opt/codex", model="gpt-5.5-mini").argv()
     assert argv[-3:] == ["--model", "gpt-5.5-mini", "-"]
-    assert CodexCli("/opt/codex").env({"PATH": "/bin"}) == {"PATH": "/bin", "AI_COMPILER_DISABLED": "1"}
+    assert CodexCli("/opt/codex").env({"PATH": "/bin"}) == {"PATH": "/bin", "KVALVE_DISABLED": "1"}
     wave = wave_of(2, prefix="RUBRIC")
     assert CodexCli.prompt(wave, 2) == "RUBRIC\n\nitem 2"  # prefix first, so every request shares it
 
@@ -434,7 +434,7 @@ async def test_codex_wave_runs_real_processes_behind_the_barrier_and_cleans_up(f
     assert {c["disabled"] for c in calls} == {"1"}
     assert all(c["argv"][:2] == ["exec", "--json"] and "--ignore-user-config" in c["argv"] for c in calls)
     (workdir,) = {os.path.realpath(c["cwd"]) for c in calls}  # one private directory per wave
-    assert os.path.basename(workdir).startswith("ai-compiler-wave-")
+    assert os.path.basename(workdir).startswith("kvalve-wave-")
     assert not os.path.exists(workdir)  # removed after the wave
 
     assert [r.index for r in result.results] == [1, 2, 3, 4, 5, 6] and not result.errors
@@ -478,7 +478,7 @@ async def test_codex_errors_and_timeouts_are_reported_per_request():
 
 
 async def test_codex_logs_never_contain_prompt_or_reply_text(caplog, fake_codex):
-    caplog.set_level("DEBUG", logger="ai_compiler")
+    caplog.set_level("DEBUG", logger="kvalve")
     wave = Wave("SECRET-PREFIX", ("item 1 SECRET-A", "SECRET-B item 2"))
     await run_wave(CodexCli(fake_codex.path), wave, concurrency=2, timeout=30)
     assert "SECRET" not in caplog.text

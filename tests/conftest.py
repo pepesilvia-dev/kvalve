@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_compiler import config
+from kvalve import config
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -116,7 +116,7 @@ record = {{
     "prefix_mode": stat.S_IMODE(os.stat(prefix_file).st_mode),
     "prefix_file": prefix_file,
     "cwd": os.getcwd(),
-    "disabled": os.environ.get("AI_COMPILER_DISABLED"),
+    "disabled": os.environ.get("KVALVE_DISABLED"),
 }}
 here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(here, "calls.jsonl"), "a") as f:
@@ -175,7 +175,7 @@ record = {{
     "index": index,
     "stdin_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
     "cwd": os.getcwd(),
-    "disabled": os.environ.get("AI_COMPILER_DISABLED"),
+    "disabled": os.environ.get("KVALVE_DISABLED"),
 }}
 here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(here, "calls.jsonl"), "a") as f:

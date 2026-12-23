@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Claude Code PreToolUse hook: keep large raw datasets out of the agent's context window.
 
-Stdlib only, so it runs under any ``python3`` without the project environment.
+Stdlib only, so it runs under any ``python3`` without the project environment. Installed
+with the package as the ``kvalve-hook`` command.
 
 It denies two kinds of tool call when they would dump a large data file into context:
 
@@ -11,14 +12,14 @@ It denies two kinds of tool call when they would dump a large data file into con
   file, as an argument or through ``<`` input redirection. A command whose stdout is
   redirected to a file writes nothing into context and is allowed.
 
-A denial tells the agent to call the ai-compiler MCP tools (``inspect_dataset`` or
+A denial tells the agent to call the kvalve MCP tools (``inspect_dataset`` or
 ``batch_compile``) instead. Everything else passes through untouched: code and config files,
 small files, missing paths (so the tool reports its own error), directories, and the
 ``tool-results/`` files where Claude Code itself spills oversized tool output (those hold
 output the agent already produced, and it is told to read them back).
 
 The hook fails open: unparseable input or an unexpected error allows the call. It never
-writes the payload anywhere. Setting ``AI_COMPILER_DISABLED=1`` in Claude Code's environment
+writes the payload anywhere. Setting ``KVALVE_DISABLED=1`` in Claude Code's environment
 turns it off.
 """
 
@@ -234,12 +235,12 @@ def deny_reason(tool_name: str, path: str, size: int) -> str:
     return (
         f"Blocked a full {tool_name} of {path} ({size:,} bytes): large raw data files must not be "
         f"dumped into the context window. First call inspect_dataset "
-        f"(mcp__ai-compiler__inspect_dataset) with path={json.dumps(path)} to get its format, "
+        f"(mcp__kvalve__inspect_dataset) with path={json.dumps(path)} to get its format, "
         f"schema, samples and token count. Then pick by task: for exact math or filters on "
         f"structured columns (count, sum, average, field == value), write a local Python script "
         f"(polars, or the stdlib csv/json modules) that reads the file and prints only the answer; "
         f"for reading or judging free text (classify, extract, tone, risk), call batch_compile "
-        f"(mcp__ai-compiler__batch_compile) with your prompt(s), and don't approximate that with "
+        f"(mcp__kvalve__batch_compile) with your prompt(s), and don't approximate that with "
         f"keyword or regex scripts. "
         f"To see specific raw lines (for example the end of a log or the lines around an error), "
         f"use Read with an offset (the line to start from) and a limit of at most "
@@ -272,8 +273,13 @@ def decide(payload: dict) -> dict | None:
     }
 
 
+def disabled() -> bool:
+    """``KVALVE_DISABLED=1`` (or the legacy ``AI_COMPILER_DISABLED=1``) turns the hook off."""
+    return "1" in (os.environ.get("KVALVE_DISABLED"), os.environ.get("AI_COMPILER_DISABLED"))
+
+
 def main() -> int:
-    if os.environ.get("AI_COMPILER_DISABLED") == "1":  # escape hatch: allow everything
+    if disabled():  # escape hatch: allow everything
         return 0
     try:
         payload = json.load(sys.stdin)

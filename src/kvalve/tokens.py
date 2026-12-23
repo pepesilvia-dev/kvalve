@@ -6,7 +6,7 @@ from functools import cache
 
 import tiktoken
 
-from ai_compiler.config import TOKEN_ENCODING
+from kvalve.config import TOKEN_ENCODING
 
 
 @cache

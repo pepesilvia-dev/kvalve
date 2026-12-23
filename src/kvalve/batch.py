@@ -37,9 +37,9 @@ from typing import Any
 
 import httpx
 
-from ai_compiler import config
-from ai_compiler.cleaners import dumps_compact
-from ai_compiler.dispatcher import (
+from kvalve import config
+from kvalve.cleaners import dumps_compact
+from kvalve.dispatcher import (
     ClaudeCli,
     CliRunner,
     CodexCli,
@@ -51,13 +51,13 @@ from ai_compiler.dispatcher import (
     canonical_json,
     run_wave,
 )
-from ai_compiler.formats import list_dataset_files
-from ai_compiler.packer import Dataset, PackResult, Slice, pack, split_dataset
-from ai_compiler.tokens import count_tokens
+from kvalve.formats import list_dataset_files
+from kvalve.packer import Dataset, PackResult, Slice, pack, split_dataset
+from kvalve.tokens import count_tokens
 
 logger = logging.getLogger(__name__)
 
-PROTOCOL = "ai-compiler/1"
+PROTOCOL = "kvalve/1"
 
 _WORKER = "Single-turn data worker. You have no tools and get no follow-up turn: answer in this one reply."
 _JSON_ONLY = "Reply with JSON only: no prose before or after it, no code fences."

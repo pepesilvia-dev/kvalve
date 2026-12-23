@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from ai_compiler.dispatcher import CLI_PATH_ENV, CODEX_PATH_ENV, find_claude_cli, find_codex_cli
+from kvalve.dispatcher import CLI_PATH_ENV, CODEX_PATH_ENV, find_claude_cli, find_codex_cli
 
 # --- inspect_dataset routing -------------------------------------------------
 
@@ -216,4 +216,4 @@ def worker_settings(env: dict[str, str] | None = None, locate: CliLocator | None
 
 # tiktoken encoding used for counting. o200k_base is a reasonable proxy for modern
 # LLM tokenizers; counts for non-OpenAI models are approximate.
-TOKEN_ENCODING = os.environ.get("AI_COMPILER_ENCODING", "o200k_base")
+TOKEN_ENCODING = os.environ.get("KVALVE_ENCODING") or os.environ.get("AI_COMPILER_ENCODING") or "o200k_base"

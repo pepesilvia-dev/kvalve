@@ -1,9 +1,9 @@
 {
   "mcpServers": {
-    "ai-compiler": {
+    "kvalve": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "ai-compiler"]
+      "args": ["run", "kvalve"]
     }
   }
 }

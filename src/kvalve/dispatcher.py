@@ -350,7 +350,7 @@ def find_codex_cli(env: dict[str, str] | None = None) -> str | None:
 
 def _worker_env(base: dict[str, str] | None) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
-    env["AI_COMPILER_DISABLED"] = "1"  # the worker must never run this project's read guard
+    env["KVALVE_DISABLED"] = "1"  # the worker must never run this project's read guard
     return env
 
 
@@ -667,7 +667,7 @@ async def run_wave(
     if isinstance(endpoint, (ClaudeCli, CodexCli)):
         # Workers run inside a private directory so the CLI finds no project instructions or
         # settings there. For claude, the prefix is written there once and every worker reads it.
-        workdir = tempfile.mkdtemp(prefix="ai-compiler-wave-")  # 0700
+        workdir = tempfile.mkdtemp(prefix="kvalve-wave-")  # 0700
         try:
             run = runner or run_cli_process
             if isinstance(endpoint, ClaudeCli):

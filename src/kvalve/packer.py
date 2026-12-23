@@ -42,8 +42,8 @@ from pathlib import Path
 import polars as pl
 from pypdf import PdfReader
 
-from ai_compiler import config
-from ai_compiler.cleaners import (
+from kvalve import config
+from kvalve.cleaners import (
     clean_frame,
     decode_bytes,
     dumps_compact,
@@ -54,9 +54,9 @@ from ai_compiler.cleaners import (
     parse_email,
     prune_json,
 )
-from ai_compiler.formats import detect_format, list_dataset_files
-from ai_compiler.profilers import DatasetError
-from ai_compiler.tokens import count_tokens, count_tokens_batch, split_by_tokens
+from kvalve.formats import detect_format, list_dataset_files
+from kvalve.profilers import DatasetError
+from kvalve.tokens import count_tokens, count_tokens_batch, split_by_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -398,7 +398,7 @@ def _jsonl_source(text: str, name: str, notes: list[str]) -> Source:
 
 # CSV / TSV
 
-_ROW_INDEX = "__ai_compiler_row__"
+_ROW_INDEX = "__kvalve_row__"
 
 
 def _split_delimited(path: Path, name: str, notes: list[str], fmt: str) -> Source:

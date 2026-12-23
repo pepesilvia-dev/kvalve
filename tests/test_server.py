@@ -4,7 +4,7 @@ import json
 
 from mcp import Client
 
-from ai_compiler.server import mcp
+from kvalve.server import mcp
 from conftest import FIXTURES
 
 
@@ -68,3 +68,17 @@ async def test_batch_compile_output_path_end_to_end(monkeypatch, fake_claude, tm
     confirmation = json.loads(result.content[0].text.split("\n\n")[0])
     assert confirmation["output_path"] == str(target) and confirmation["record_count"] == 3
     assert json.loads(target.read_text())["mode"] == "broadcast"
+
+
+def test_console_scripts_resolve():
+    import importlib
+    import tomllib
+    from pathlib import Path
+
+    project = tomllib.loads((Path(__file__).resolve().parent.parent / "pyproject.toml").read_text())["project"]
+    scripts = project["scripts"]
+    assert set(scripts) == {"kvalve", "kvalve-hook"}
+    for target in scripts.values():
+        module, func = target.split(":")
+        assert callable(getattr(importlib.import_module(module), func))
+    assert project["license"] == "Apache-2.0" and project["requires-python"] == ">=3.12"

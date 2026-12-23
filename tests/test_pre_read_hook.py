@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-HOOK = ROOT / "hooks" / "pre_read_hook.py"
+HOOK = ROOT / "src" / "kvalve" / "hook.py"
 
 _spec = importlib.util.spec_from_file_location("pre_read_hook", HOOK)
 hook = importlib.util.module_from_spec(_spec)
@@ -120,7 +120,7 @@ def test_tool_results_default_to_the_home_claude_directory(tmp_path, monkeypatch
 
 
 def test_old_wave_chunk_files_are_no_longer_exempt(tmp_path):
-    wave = tmp_path / ".ai_compiler" / "waves" / "abc123"
+    wave = tmp_path / ".kvalve" / "waves" / "abc123"
     make(wave / "manifest.json", 10)
     make(wave / "chunk_1.txt", BIG)
     assert_denied(read(make(wave / "chunk_2.txt", BIG), tmp_path))
@@ -194,8 +194,11 @@ def test_other_tools_and_malformed_input_pass(tmp_path):
     assert hook.decide({"tool_name": "Read", "tool_input": {}}) is None
 
 
+DISABLE_VARS = ("KVALVE_DISABLED", "AI_COMPILER_DISABLED")
+
+
 def run_hook(stdin: str, **env: str) -> subprocess.CompletedProcess:
-    environ = {k: v for k, v in os.environ.items() if k != "AI_COMPILER_DISABLED"} | env
+    environ = {k: v for k, v in os.environ.items() if k not in DISABLE_VARS} | env
     return subprocess.run(
         [sys.executable, str(HOOK)], input=stdin, capture_output=True, text=True, timeout=30, env=environ
     )
@@ -221,11 +224,12 @@ def test_process_allows_silently(tmp_path):
     assert proc.returncode == 0 and proc.stdout == ""
 
 
+@pytest.mark.parametrize("var", DISABLE_VARS)  # AI_COMPILER_DISABLED: legacy alias, still honoured
 @pytest.mark.parametrize(("value", "denied"), [("1", False), ("0", True), ("", True), ("true", True)])
-def test_ai_compiler_disabled_bypasses_the_hook(tmp_path, value, denied):
+def test_disable_variable_bypasses_the_hook(tmp_path, var, value, denied):
     f = make(tmp_path / "big.json", BIG)
     event = {"tool_name": "Read", "tool_input": {"file_path": str(f)}, "cwd": str(tmp_path)}
-    proc = run_hook(json.dumps(event), AI_COMPILER_DISABLED=value)
+    proc = run_hook(json.dumps(event), **{var: value})
     assert proc.returncode == 0
     if denied:
         assert_denied(json.loads(proc.stdout), f)
@@ -256,8 +260,8 @@ def test_settings_register_hook_and_server():
     (entry,) = settings["hooks"]["PreToolUse"]
     assert set(entry["matcher"].split("|")) == {"Read", "Bash"}
     (command,) = entry["hooks"]
-    assert command["type"] == "command" and "hooks/pre_read_hook.py" in command["command"]
-    assert "ai-compiler" in settings["enabledMcpjsonServers"]
+    assert command["type"] == "command" and "src/kvalve/hook.py" in command["command"]
+    assert "kvalve" in settings["enabledMcpjsonServers"]
 
-    server = json.loads((ROOT / ".mcp.json").read_text())["mcpServers"]["ai-compiler"]
-    assert [server["command"], *server["args"]] == ["uv", "run", "ai-compiler"]
+    server = json.loads((ROOT / ".mcp.json").read_text())["mcpServers"]["kvalve"]
+    assert [server["command"], *server["args"]] == ["uv", "run", "kvalve"]

@@ -19,8 +19,8 @@ from typing import Any
 import polars as pl
 from pypdf import PdfReader
 
-from ai_compiler import config
-from ai_compiler.cleaners import (
+from kvalve import config
+from kvalve.cleaners import (
     clean_frame,
     decode_bytes,
     dumps_compact,
@@ -31,8 +31,8 @@ from ai_compiler.cleaners import (
     parse_email,
     prune_json,
 )
-from ai_compiler.formats import list_dataset_files
-from ai_compiler.tokens import count_tokens
+from kvalve.formats import list_dataset_files
+from kvalve.tokens import count_tokens
 
 
 class DatasetError(ValueError):

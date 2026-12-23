@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from ai_compiler import config
-from ai_compiler.cleaners import normalize_text
-from ai_compiler.packer import PackResult, auto_slice_tokens, pack, pack_dataset, split_dataset
-from ai_compiler.profilers import DatasetError
-from ai_compiler.tokens import count_tokens, count_tokens_batch, split_by_tokens
+from kvalve import config
+from kvalve.cleaners import normalize_text
+from kvalve.packer import PackResult, auto_slice_tokens, pack, pack_dataset, split_dataset
+from kvalve.profilers import DatasetError
+from kvalve.tokens import count_tokens, count_tokens_batch, split_by_tokens
 from conftest import FIXTURES, make_email, make_orders, make_pdf, write_csv, write_json
 
 

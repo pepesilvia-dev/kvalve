@@ -1,6 +1,6 @@
 import pytest
 
-from ai_compiler.formats import detect_format
+from kvalve.formats import detect_format
 
 
 @pytest.mark.parametrize(

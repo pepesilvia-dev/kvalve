@@ -10,8 +10,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ai_compiler import config
-from ai_compiler.batch import (
+from kvalve import config
+from kvalve.batch import (
     BatchError,
     merge_json,
     merged_records,
@@ -240,7 +240,7 @@ async def test_subscription_mode_runs_cli_workers_and_returns_the_merged_result(
     assert f"{n} of {n} succeeded; list-price estimate $" in line2
 
     # No wave files: nothing is written under the working directory, and no data comes back.
-    assert not (tmp_path / ".ai_compiler").exists()
+    assert not (tmp_path / ".kvalve").exists()
     assert "Customer 0" not in out
 
 
@@ -333,7 +333,7 @@ async def test_codex_subscription_without_a_codex_binary_says_how_to_fix_it(code
 
 
 async def test_api_mapreduce_warms_up_fans_out_and_merges(big_csv, caplog):
-    caplog.set_level("INFO", logger="ai_compiler")
+    caplog.set_level("INFO", logger="kvalve")
     order: list[int] = []
     systems: set[str] = set()
 

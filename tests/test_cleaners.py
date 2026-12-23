@@ -1,6 +1,6 @@
 import polars as pl
 
-from ai_compiler.cleaners import clean_frame, html_to_text, normalize_text, parse_email, prune_json
+from kvalve.cleaners import clean_frame, html_to_text, normalize_text, parse_email, prune_json
 from conftest import FIXTURES
 
 
