@@ -19,8 +19,10 @@ from ai_compiler.tokens import count_tokens
 logger = logging.getLogger(__name__)
 
 RECOMMENDATION = (
-    f"Too large to inline (limit {config.FULL_TEXT_TOKEN_THRESHOLD} tokens). Don't read this dataset "
-    "directly; process it with batch_compile(path, prompts)."
+    f"Too large to inline (limit {config.FULL_TEXT_TOKEN_THRESHOLD} tokens); don't read it directly. "
+    "Exact math or filters on structured columns (count, sum, average, field == value): write a "
+    "local Python script from this schema. Reading or judging free text (classify, extract, tone, "
+    "risk): batch_compile(path, prompts); don't approximate that with keyword or regex scripts."
 )
 
 # Progressively tighter truncation, tried in order until the summary fits the budget:

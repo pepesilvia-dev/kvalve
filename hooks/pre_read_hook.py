@@ -233,10 +233,14 @@ def check_bash(tool_input: dict, cwd: str) -> tuple[str, int] | None:
 def deny_reason(tool_name: str, path: str, size: int) -> str:
     return (
         f"Blocked a full {tool_name} of {path} ({size:,} bytes): large raw data files must not be "
-        f"dumped into the context window. Use the ai-compiler MCP tools instead: call "
-        f"inspect_dataset (mcp__ai-compiler__inspect_dataset) with path={json.dumps(path)} to get "
-        f"its format, schema, samples and token count, then batch_compile "
-        f"(mcp__ai-compiler__batch_compile) with your prompt(s) to process the whole dataset. "
+        f"dumped into the context window. First call inspect_dataset "
+        f"(mcp__ai-compiler__inspect_dataset) with path={json.dumps(path)} to get its format, "
+        f"schema, samples and token count. Then pick by task: for exact math or filters on "
+        f"structured columns (count, sum, average, field == value), write a local Python script "
+        f"(polars, or the stdlib csv/json modules) that reads the file and prints only the answer; "
+        f"for reading or judging free text (classify, extract, tone, risk), call batch_compile "
+        f"(mcp__ai-compiler__batch_compile) with your prompt(s), and don't approximate that with "
+        f"keyword or regex scripts. "
         f"To see specific raw lines (for example the end of a log or the lines around an error), "
         f"use Read with an offset (the line to start from) and a limit of at most "
         f"{MAX_BOUNDED_LINES} lines."
