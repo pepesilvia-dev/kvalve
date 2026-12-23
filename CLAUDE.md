@@ -1,0 +1,2 @@
+- Always use `uv add <package>` to install dependencies and `uv run <script.py>` to execute Python code.
+- Never use `pip` or global Python.
