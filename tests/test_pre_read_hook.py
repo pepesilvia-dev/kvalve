@@ -240,6 +240,15 @@ def test_disable_variable_bypasses_the_hook(tmp_path, var, value, denied):
         assert proc.stdout == ""
 
 
+def test_process_reads_non_ascii_paths_as_utf8(tmp_path):
+    # PYTHONIOENCODING=latin-1 stands in for Windows, where stdin defaults to the ANSI code page.
+    f = make(tmp_path / "données" / "café.json", BIG)
+    event = {"tool_name": "Read", "tool_input": {"file_path": str(f)}, "cwd": str(tmp_path)}
+    proc = run_hook(json.dumps(event, ensure_ascii=False), PYTHONIOENCODING="latin-1")
+    assert proc.returncode == 0
+    assert_denied(json.loads(proc.stdout), f)
+
+
 @pytest.mark.parametrize("stdin", ["", "not json", "[1, 2]"])
 def test_process_fails_open(stdin):
     proc = run_hook(stdin)

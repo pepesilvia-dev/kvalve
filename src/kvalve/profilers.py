@@ -435,7 +435,7 @@ def _profile_directory(root: Path) -> Profile:
     exact = not remaining and not failed and all(p.tokens_exact and p.records_exact for _, p in profiled)
     text = None
     if exact:
-        text = "\n\n".join(f"### {fp.relative_to(root)}\n{p.text}" for fp, p in profiled)
+        text = "\n\n".join(f"### {fp.relative_to(root).as_posix()}\n{p.text}" for fp, p in profiled)
         tokens = count_tokens(text)
 
     schema: dict[str, Any] = {"files": len(files), "by_format": dict(Counter(fmt for _, fmt in files))}
@@ -444,7 +444,7 @@ def _profile_directory(root: Path) -> Profile:
     samples = []
     for fp, p in profiled[:2]:
         first = p.samples[0] if p.samples else ""
-        samples.append(f"{fp.relative_to(root)}: {first if isinstance(first, str) else dumps_compact(first)}")
+        samples.append(f"{fp.relative_to(root).as_posix()}: {first if isinstance(first, str) else dumps_compact(first)}")
     return Profile(
         format="directory",
         size_bytes=sum(fp.stat().st_size for fp, _ in files),

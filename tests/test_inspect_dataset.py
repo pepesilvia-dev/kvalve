@@ -4,6 +4,7 @@ import pytest
 
 from kvalve import config
 from kvalve.inspector import inspect_dataset, render
+from kvalve.packer import pack_dataset
 from kvalve.profilers import DatasetError
 from kvalve.tokens import count_tokens
 from conftest import FIXTURES, make_email, make_orders, make_pdf, set_home, write_csv, write_json
@@ -178,6 +179,22 @@ class TestSummaries:
         assert result["schema"]["body"] == "html"
         assert result["samples"][0].startswith("From: Store <news@example.com>")
         assert "<p>" not in result["samples"][0]
+
+    def test_nested_files_are_labelled_with_forward_slashes(self, tmp_path):
+        # Same labels as batch_compile's packer on every OS (not sub\\b.json on Windows).
+        (tmp_path / "sub").mkdir()
+        write_json(tmp_path / "sub" / "b.json", make_orders(2))
+        small = inspect_dataset(str(tmp_path))
+        assert [line for line in small["content"].splitlines() if line.startswith("### ")] == ["### sub/b.json"]
+        assert "### sub/b.json\n" in pack_dataset(tmp_path).slices[0].text
+
+        mail = tmp_path / "mail" / "inbox"
+        mail.mkdir(parents=True)
+        for i in range(40):
+            (mail / f"msg{i:03d}.eml").write_text(make_email(i, "<p>" + "Status update. " * 15 + "</p>"), encoding="utf-8", newline="\n")
+        big = inspect_dataset(str(tmp_path / "mail"))
+        assert_summary(big)
+        assert big["samples"][0].startswith("inbox/msg000.eml: From:")
 
     def test_directory_of_many_emails(self, tmp_path):
         for i in range(40):

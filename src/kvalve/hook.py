@@ -282,6 +282,8 @@ def main() -> int:
     if disabled():  # escape hatch: allow everything
         return 0
     try:
+        # Claude Code sends UTF-8; Windows would otherwise decode stdin with the ANSI code page.
+        sys.stdin.reconfigure(encoding="utf-8")
         payload = json.load(sys.stdin)
         decision = decide(payload) if isinstance(payload, dict) else None
     except Exception:  # fail open: a broken hook must never wedge the agent
