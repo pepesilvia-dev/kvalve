@@ -28,10 +28,14 @@ Build a local, deterministic pre-flight data compiler packaged as a 2-tool MCP s
   2. Fire **Request #1 alone** (`await`) to populate the provider's server-side KV cache.
   3. Immediately fan out **Requests `2..N` concurrently** (`asyncio.gather` with semaphore rate-limit control) while the KV cache is hot.
   4. Merge/deduplicate JSON outputs locally and return a single distilled payload.
+- **Dual Execution (chosen per call from the environment):**
+  - **API-Key / Router Mode** (`WORKER_API_KEY` or `WORKER_BASE_URL` is set; a bare `WORKER_BASE_URL` authenticates with bearer token `sk-local`): run the warm-up barrier above with `httpx`. Inject provider cache markers on the shared prefix: `cache_control: {"type": "ephemeral"}` for Anthropic, `prompt_cache_key` (derived from the prefix SHA-256) for OpenAI-compatible endpoints. Retry 429/5xx/transport errors with exponential backoff. `WORKER_MODEL` picks the model (defaults to `claude-opus-5-5` on Anthropic; required elsewhere). `WORKER_PROVIDER=anthropic|openai` overrides provider auto-detection.
+  - **Subscription-Only Mode** (neither variable set): make no API calls. Write `chunk_1.txt..chunk_N.txt` (each = canonical prefix + one suffix) and `manifest.json` to `WAVE_DIR/<batch_id>/` (default `.ai_compiler/waves/`, `batch_id` is content-addressed). Return chunk_1's full contents inline (it starts with the canonical rubric, priming the outer harness's prefix cache) plus the exact paths of chunks 2..N. Never add a third MCP tool for this. When `N >= 4`, append a 2-line factual telemetry footer: token savings and estimated API-mode speed/cost gains.
+- **Module layout:** `dispatcher.py` holds the prefix hasher, provider request adapters and the warm-up/fan-out dispatcher, with no imports from the rest of the package. `batch.py` holds routing, prompt assembly, wave files, JSON merging and telemetry.
 
 ## Coding & Build Guardrails
 - Always use `uv add` and `uv run` for dependency and script execution.
 - Keep parallel worker calls strictly single-turn with zero tool definitions attached (no sub-agent loops).
-- Never log raw sensitive input payloads to disk; log only SHA-256 prefix hashes, token counts, and cache hit telemetry.
+- Never log raw sensitive input payloads to disk; log only SHA-256 prefix hashes, token counts, and cache hit telemetry. (Subscription-mode wave files are deliberate data artifacts, not logs: they are written owner-only (0600) under a gitignored directory.)
 - Build and verify incrementally: Step 1 (Project skeleton + `inspect_dataset`), Step 2 (Local cleaner + `tiktoken` bin-packer), Step 3 (`batch_compile` warm-up barrier + async fan-out), Step 4 (Tests & MCP registration).
 - Keep the prefix-hasher and async fan-out dispatcher isolated in their own module so they can optionally be ported to Rust + Tokio in v2.

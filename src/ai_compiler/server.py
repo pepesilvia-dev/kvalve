@@ -1,4 +1,4 @@
-"""MCP server registration. Step 1 exposes ``inspect_dataset``; ``batch_compile`` lands in Step 3."""
+"""MCP server registration: exactly two tools, ``inspect_dataset`` and ``batch_compile``."""
 
 import asyncio
 
@@ -6,6 +6,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ai_compiler import config
+from ai_compiler.batch import BatchError, run_batch
 from ai_compiler.inspector import inspect_dataset as _inspect_dataset
 from ai_compiler.inspector import render
 from ai_compiler.profilers import DatasetError
@@ -38,6 +39,27 @@ async def inspect_dataset(path: str) -> str:
         # ToolError text reaches the model; any other exception is reported as an opaque crash.
         raise ToolError(str(e)) from e
     return render(result)
+
+
+BATCH_DESCRIPTION = (
+    "Run prompts over a whole dataset (file or directory) without loading it into context. Every "
+    "record is cleaned and token-packed locally, then routed: one prompt -> MapReduce (the prompt "
+    "is a fixed rubric applied to each data slice; JSON replies are merged into one 'result'); "
+    "two or more prompts -> Broadcast (the whole cleaned dataset is the fixed prefix, one answer per "
+    f"prompt in 'results'; needs the cleaned data under {config.SUBSCRIPTION_BROADCAST_MAX_TOKENS:,} "
+    f"tokens, or {config.BROADCAST_MAX_TOKENS:,} with a worker API). output_schema (a JSON Schema) "
+    "fixes the shape of every reply. With a worker API configured, returns the merged results. "
+    "Otherwise writes chunk files, returns chunk_1 inline plus the paths of the other chunks, and "
+    "'next' says how to process them."
+)
+
+
+@mcp.tool(structured_output=False, description=BATCH_DESCRIPTION)
+async def batch_compile(path: str, prompts: list[str], output_schema: dict | None = None) -> str:
+    try:
+        return await run_batch(path, prompts, output_schema)
+    except (DatasetError, BatchError) as e:
+        raise ToolError(str(e)) from e
 
 
 def run() -> None:
