@@ -17,13 +17,13 @@ Requires [uv](https://docs.astral.sh/uv/). uv fetches Python 3.12+ itself if nee
     "kvalve": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/pepesilvia-dev/kvalve", "kvalve"]
+      "args": ["kvalve"]
     }
   }
 }
 ```
 
-Or from the command line: `claude mcp add kvalve -- uvx --from git+https://github.com/pepesilvia-dev/kvalve kvalve`.
+Or from the command line: `claude mcp add kvalve -- uvx kvalve`.
 
 **2. Add the read guard (optional, recommended).** Add this to `.claude/settings.json` in your project, or to `~/.claude/settings.json` to cover every project. It stops the agent from reading large data files straight into context and points it at the two tools instead (see [Read guard](#read-guard-hook)):
 
@@ -36,7 +36,7 @@ Or from the command line: `claude mcp add kvalve -- uvx --from git+https://githu
         "hooks": [
           {
             "type": "command",
-            "command": "uvx --from git+https://github.com/pepesilvia-dev/kvalve kvalve-hook",
+            "command": "uvx --from kvalve kvalve-hook",
             "timeout": 30
           }
         ]
@@ -50,7 +50,9 @@ Keep the server name `kvalve`: the hook's denial message tells the agent to call
 
 That's it. With no API variables set, workers run as headless `claude -p` processes on your existing Claude Code login. No API key is needed.
 
-> **Fastest hook:** the hook runs on every `Read` and `Bash` call. To skip uvx's startup work, install once with `uv tool install git+https://github.com/pepesilvia-dev/kvalve` and use `"command": "kvalve"` (no `args`) for the server and `"command": "kvalve-hook"` for the hook.
+> **Latest code from GitHub:** to run the `master` branch instead of the PyPI release, use `uvx --from git+https://github.com/pepesilvia-dev/kvalve kvalve` for the server (`"args": ["--from", "git+https://github.com/pepesilvia-dev/kvalve", "kvalve"]`) and `uvx --from git+https://github.com/pepesilvia-dev/kvalve kvalve-hook` for the hook.
+
+> **Fastest hook:** the hook runs on every `Read` and `Bash` call. To skip uvx's startup work, install once with `uv tool install kvalve` (or `uv tool install git+https://github.com/pepesilvia-dev/kvalve`) and use `"command": "kvalve"` (no `args`) for the server and `"command": "kvalve-hook"` for the hook.
 
 ### From a local clone
 
@@ -107,7 +109,7 @@ When Codex is also the outer agent, register the server in `~/.codex/config.toml
 ```toml
 [mcp_servers.kvalve]
 command = "uvx"
-args = ["--from", "git+https://github.com/pepesilvia-dev/kvalve", "kvalve"]
+args = ["kvalve"]
 env = { WORKER_PROVIDER = "codex-cli" }
 ```
 
