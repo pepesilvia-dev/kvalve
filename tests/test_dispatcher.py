@@ -4,6 +4,7 @@ and a fake ``claude`` executable."""
 import asyncio
 import json
 import os
+import sys
 
 import httpx
 import pytest
@@ -262,18 +263,27 @@ def executable(path) -> str:
     return str(path)
 
 
+# On Windows shutil.which only matches a PATHEXT suffix, and returns it as PATHEXT spells it
+# (claude.CMD), so a fake found through PATH needs one, and paths compare case-insensitively.
+PATH_EXT = ".cmd" if sys.platform == "win32" else ""
+
+
+def same_path(found: str | None, expected: str) -> bool:
+    return found is not None and os.path.normcase(found) == os.path.normcase(expected)
+
+
 def test_find_claude_cli_prefers_env_then_path_then_newest_vscode_extension(tmp_path):
     home = tmp_path / "home"
     ext = home / ".vscode-server" / "extensions"
     old = executable(ext / "anthropic.claude-code-2.1.340-linux-x64" / "resources" / "native-binary" / "claude")
     new = executable(ext / "anthropic.claude-code-2.1.1000-linux-x64" / "resources" / "native-binary" / "claude")
-    on_path = executable(tmp_path / "bin" / "claude")
+    on_path = executable(tmp_path / "bin" / f"claude{PATH_EXT}")
     explicit = executable(tmp_path / "custom" / "claude-dev")
     base = {"HOME": str(home), "PATH": ""}
 
     assert find_claude_cli(base) == new  # 2.1.1000 > 2.1.340: compared as versions, not as text
     assert old != new
-    assert find_claude_cli(base | {"PATH": str(tmp_path / "bin")}) == on_path
+    assert same_path(find_claude_cli(base | {"PATH": str(tmp_path / "bin")}), on_path)
     assert find_claude_cli(base | {"PATH": str(tmp_path / "bin"), "CLAUDE_CLI_PATH": explicit}) == explicit
     # A wrong CLAUDE_CLI_PATH is not silently replaced by another binary.
     assert find_claude_cli(base | {"PATH": str(tmp_path / "bin"), "CLAUDE_CLI_PATH": str(tmp_path / "nope")}) is None
@@ -383,12 +393,12 @@ async def test_cli_logs_never_contain_prompt_or_reply_text(caplog, fake_claude):
 
 def test_find_codex_cli_prefers_env_then_path(tmp_path):
     (tmp_path / "bin").mkdir()
-    on_path = tmp_path / "bin" / "codex"
+    on_path = tmp_path / "bin" / f"codex{PATH_EXT}"
     explicit = tmp_path / "my-codex"
     for path in (on_path, explicit):
         path.write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
         path.chmod(0o755)
-    assert find_codex_cli({"PATH": str(tmp_path / "bin")}) == str(on_path)
+    assert same_path(find_codex_cli({"PATH": str(tmp_path / "bin")}), str(on_path))
     assert find_codex_cli({"PATH": str(tmp_path / "bin"), "CODEX_CLI_PATH": str(explicit)}) == str(explicit)
     # A wrong CODEX_CLI_PATH is not silently replaced by the codex on PATH.
     assert find_codex_cli({"PATH": str(tmp_path / "bin"), "CODEX_CLI_PATH": str(tmp_path / "nope")}) is None

@@ -128,9 +128,7 @@ record = {{
     "cwd": os.getcwd(),
     "disabled": os.environ.get("KVALVE_DISABLED"),
 }}
-here = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(here, "calls.jsonl"), "a", encoding="utf-8") as f:
-    f.write(json.dumps(record) + "\n")
+{record_call}
 fail = os.environ.get("FAKE_CLAUDE_FAIL", "")
 if fail == "crash" or fail == str(index):
     sys.stderr.write("boom: not logged in\n")
@@ -152,10 +150,32 @@ print(json.dumps({{
 """
 
 
+# Each run claims the next free calls/NNNNNN.json with an exclusive create. Concurrent workers
+# cannot share one append-mode log: Windows emulates O_APPEND as seek-then-write, so two
+# processes can write at the same offset and one record silently replaces the other.
+RECORD_CALL = """\
+calls_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calls")
+os.makedirs(calls_dir, exist_ok=True)
+seq = 0
+while True:
+    try:
+        fd = os.open(os.path.join(calls_dir, "%06d.json" % seq), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        break
+    except FileExistsError:
+        seq += 1
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(record, f)"""
+
+
+def read_calls(directory: Path) -> list[dict]:
+    """The fake CLI's recorded runs, in the order they recorded themselves (warm-up first)."""
+    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted((directory / "calls").glob("*.json"))]
+
+
 def write_fake_cli(directory: Path, name: str, source: str) -> str:
     """Write a Python stand-in for the ``name`` CLI and return the path to launch it by."""
     script = directory / name
-    script.write_text(source.format(python=sys.executable), encoding="utf-8", newline="\n")
+    script.write_text(source.format(python=sys.executable, record_call=RECORD_CALL), encoding="utf-8", newline="\n")
     if os.name != "nt":
         script.chmod(0o755)
         return str(script)
@@ -177,8 +197,7 @@ def fake_claude(tmp_path: Path):
 
         @staticmethod
         def calls() -> list[dict]:
-            log = directory / "calls.jsonl"
-            return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+            return read_calls(directory)
 
     return Fake
 
@@ -198,9 +217,7 @@ record = {{
     "cwd": os.getcwd(),
     "disabled": os.environ.get("KVALVE_DISABLED"),
 }}
-here = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(here, "calls.jsonl"), "a", encoding="utf-8") as f:
-    f.write(json.dumps(record) + "\n")
+{record_call}
 
 def emit(event):
     print(json.dumps(event), flush=True)
@@ -236,7 +253,6 @@ def fake_codex(tmp_path: Path):
 
         @staticmethod
         def calls() -> list[dict]:
-            log = directory / "calls.jsonl"
-            return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+            return read_calls(directory)
 
     return Fake
