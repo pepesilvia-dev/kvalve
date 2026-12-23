@@ -22,7 +22,15 @@ from ai_compiler.batch import (
 )
 from conftest import FIXTURES, make_orders, write_csv
 
-WORKER_ENV = ("WORKER_API_KEY", "WORKER_BASE_URL", "WORKER_MODEL", "WORKER_PROVIDER", "WORKER_CONCURRENCY")
+WORKER_ENV = (
+    "WORKER_API_KEY",
+    "WORKER_BASE_URL",
+    "WORKER_MODEL",
+    "WORKER_PROVIDER",
+    "WORKER_CONCURRENCY",
+    "CLAUDE_CLI_PATH",
+    "CODEX_CLI_PATH",
+)
 
 
 @pytest.fixture
@@ -37,6 +45,21 @@ def subscription(monkeypatch, fake_claude):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CLAUDE_CLI_PATH", fake_claude.path)
     return fake_claude
+
+
+@pytest.fixture
+def codex_subscription(monkeypatch, fake_codex):
+    """Subscription mode through the fake codex executable."""
+    for name in WORKER_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("WORKER_PROVIDER", "codex-cli")
+    monkeypatch.setenv("CODEX_CLI_PATH", fake_codex.path)
+    return fake_codex
+
+
+def installed(*clis: str):
+    """A CLI locator that finds exactly these providers' binaries."""
+    return lambda provider, env: f"/usr/bin/{provider}" if provider in clis else None
 
 
 def anthropic_settings(**kw) -> config.WorkerSettings:
@@ -68,10 +91,12 @@ def slice_index(request: httpx.Request) -> int:
 
 
 def test_worker_settings_dual_mode_detection():
-    sub = config.worker_settings({})
+    claude = installed("claude-cli")
+    sub = config.worker_settings({}, claude)
     assert (sub.execution, sub.provider, sub.model, sub.concurrency) == ("subscription", "claude-cli", "haiku", 4)
-    assert config.worker_settings({"WORKER_API_KEY": "  "}).execution == "subscription"
-    tuned = config.worker_settings({"WORKER_MODEL": "sonnet", "WORKER_CONCURRENCY": "2"})
+    assert sub.cli_path == "/usr/bin/claude-cli"
+    assert config.worker_settings({"WORKER_API_KEY": "  "}, claude).execution == "subscription"
+    tuned = config.worker_settings({"WORKER_MODEL": "sonnet", "WORKER_CONCURRENCY": "2"}, claude)
     assert (tuned.execution, tuned.model, tuned.concurrency) == ("subscription", "sonnet", 2)
 
     ant = config.worker_settings({"WORKER_API_KEY": "sk-ant-x"})
@@ -80,7 +105,7 @@ def test_worker_settings_dual_mode_detection():
     )
     for bad in ("0", "many", "-2"):
         with pytest.raises(ValueError, match="WORKER_CONCURRENCY"):
-            config.worker_settings({"WORKER_CONCURRENCY": bad})
+            config.worker_settings({"WORKER_CONCURRENCY": bad}, claude)
 
     router = config.worker_settings({"WORKER_BASE_URL": "http://localhost:4000/v1", "WORKER_MODEL": "m"})
     assert (router.provider, router.api_key, router.model) == ("openai", "sk-local", "m")
@@ -90,8 +115,46 @@ def test_worker_settings_dual_mode_detection():
 
     forced = config.worker_settings({"WORKER_BASE_URL": "http://proxy:8080", "WORKER_PROVIDER": "Anthropic"})
     assert (forced.provider, forced.api_key, forced.model) == ("anthropic", "sk-local", "claude-opus-5-5")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="auto, anthropic, openai, claude-cli, codex-cli; got 'gemini'"):
         config.worker_settings({"WORKER_API_KEY": "k", "WORKER_PROVIDER": "gemini"})
+
+
+def test_worker_provider_auto_detection_falls_back_from_api_to_claude_to_codex():
+    both, codex, none = installed("claude-cli", "codex-cli"), installed("codex-cli"), installed()
+    # API mode wins whenever a key or base URL is set, even with both CLIs installed.
+    assert config.worker_settings({"WORKER_API_KEY": "sk-ant-x"}, both).provider == "anthropic"
+    assert config.worker_settings({"WORKER_BASE_URL": "http://localhost:4000/v1"}, both).provider == "openai"
+    # Otherwise claude first, then codex.
+    assert config.worker_settings({}, both).provider == "claude-cli"
+    cx = config.worker_settings({}, codex)
+    assert (cx.execution, cx.provider, cx.model, cx.concurrency, cx.cli_path) == (
+        "subscription", "codex-cli", None, 4, "/usr/bin/codex-cli"
+    )
+    assert config.worker_settings({"WORKER_MODEL": "gpt-5.5", "WORKER_CONCURRENCY": "2"}, codex).model == "gpt-5.5"
+    assert config.worker_settings({"WORKER_PROVIDER": " AUTO "}, codex).provider == "codex-cli"
+    with pytest.raises(ValueError, match="no worker is available: set WORKER_API_KEY"):
+        config.worker_settings({}, none)
+
+
+def test_worker_provider_can_be_forced():
+    both = installed("claude-cli", "codex-cli")
+    # A CLI provider wins over API credentials in the environment.
+    forced = config.worker_settings({"WORKER_API_KEY": "sk-ant-x", "WORKER_PROVIDER": "codex-cli"}, both)
+    assert (forced.execution, forced.provider, forced.api_key) == ("subscription", "codex-cli", None)
+    assert config.worker_settings({"WORKER_PROVIDER": "claude-cli"}, both).model == "haiku"
+    with pytest.raises(ValueError, match="WORKER_PROVIDER=codex-cli needs the codex CLI, but it was not found on PATH"):
+        config.worker_settings({"WORKER_PROVIDER": "codex-cli"}, installed("claude-cli"))
+    with pytest.raises(ValueError, match="WORKER_PROVIDER=anthropic needs WORKER_API_KEY or WORKER_BASE_URL"):
+        config.worker_settings({"WORKER_PROVIDER": "anthropic"}, both)
+
+
+def test_a_wrong_cli_path_variable_is_reported_not_skipped(tmp_path, fake_codex):
+    # The real locators: a broken CLAUDE_CLI_PATH must not fall through to a working codex.
+    env = {"CLAUDE_CLI_PATH": str(tmp_path / "nope"), "CODEX_CLI_PATH": fake_codex.path, "PATH": ""}
+    with pytest.raises(ValueError, match="CLAUDE_CLI_PATH is set to .*nope', which is not an executable claude"):
+        config.worker_settings(env)
+    found = config.worker_settings({"CODEX_CLI_PATH": fake_codex.path, "PATH": "", "HOME": str(tmp_path)})
+    assert (found.provider, found.cli_path) == ("codex-cli", fake_codex.path)
 
 
 # --- routing -----------------------------------------------------------------------------
@@ -216,7 +279,7 @@ async def test_subscription_warm_up_failure_aborts_the_batch(subscription, big_c
 
 async def test_subscription_without_a_claude_binary_says_how_to_fix_it(subscription, big_csv, monkeypatch, tmp_path):
     monkeypatch.setenv("CLAUDE_CLI_PATH", str(tmp_path / "missing" / "claude"))
-    with pytest.raises(BatchError, match="Set CLAUDE_CLI_PATH to the claude binary"):
+    with pytest.raises(BatchError, match="CLAUDE_CLI_PATH is set to .*, which is not an executable claude binary"):
         await run_batch(str(big_csv), ["task"])
 
 
@@ -231,6 +294,39 @@ async def test_subscription_accepts_an_injected_runner(subscription, big_csv):
     assert seen[0].startswith('<slice index="1"') and not subscription.calls()
     assert payload["result"] is None and len(payload["unparsed"]) == payload["chunks"] - 1
     assert [f["error"] for f in payload["failed"]] == ["the model declined this request (stop_reason: refusal)"]
+
+
+async def test_codex_subscription_runs_codex_workers_and_returns_the_merged_result(codex_subscription, big_csv):
+    out = await run_batch(str(big_csv), ["Collect the order ids you see."])
+    body, footer = out.split("\n\n")
+    payload = json.loads(body)
+    n = payload["chunks"]
+    assert (payload["execution"], payload["provider"], payload["model"]) == ("subscription", "codex-cli", None)
+    assert payload["succeeded"] == n >= 4 and payload["result"] == {"seen": list(range(1, n + 1))}
+    calls = codex_subscription.calls()
+    assert calls[0]["index"] == 1 and len(calls) == n
+    assert all("--model" not in c["argv"] for c in calls)  # the CLI's own default model
+    line1, line2 = footer.splitlines()
+    assert f"{(n - 1) * 4608:,} (" in line1
+    assert line2.startswith(f"codex-cli (default model): 1 warm-up + {n - 1} calls at concurrency 4 in ")
+    assert "list-price" not in line2  # codex reports no cost
+
+
+async def test_codex_subscription_failures_are_reported(codex_subscription, big_csv, monkeypatch):
+    monkeypatch.setenv("WORKER_MODEL", "gpt-5.5-mini")
+    monkeypatch.setenv("FAKE_CODEX_FAIL", "2")
+    payload = json.loads((await run_batch(str(big_csv), ["task"])).split("\n\n")[0])
+    assert payload["model"] == "gpt-5.5-mini"
+    assert payload["failed"] == [{"chunk": 2, "error": "codex exited with code 1: 401 Unauthorized: run codex login"}]
+    monkeypatch.setenv("FAKE_CODEX_FAIL", "crash")
+    with pytest.raises(BatchError, match="warm-up request failed, fan-out aborted: codex exited with code 1"):
+        await run_batch(str(big_csv), ["task"])
+
+
+async def test_codex_subscription_without_a_codex_binary_says_how_to_fix_it(codex_subscription, big_csv, monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_CLI_PATH", str(tmp_path / "missing" / "codex"))
+    with pytest.raises(BatchError, match="CODEX_CLI_PATH is set to .*, which is not an executable codex binary"):
+        await run_batch(str(big_csv), ["task"])
 
 
 # --- API mode ---------------------------------------------------------------------------

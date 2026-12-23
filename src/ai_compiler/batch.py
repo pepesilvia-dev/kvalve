@@ -15,7 +15,7 @@ Both modes run ``dispatcher.run_wave`` (warm-up barrier, then the concurrent fan
 the merged payload:
 
 - **API mode**: HTTP requests to the configured worker endpoint.
-- **Subscription mode**: headless ``claude -p`` workers on the CLI's own login. From
+- **Subscription mode**: headless ``claude -p`` (or ``codex exec``) workers on the CLI's own login. From
   ``TELEMETRY_MIN_CHUNKS`` chunks on, a 2-line telemetry footer follows the payload.
 
 With ``output_path``, the payload goes to that file instead (owner-only, 0600, written atomically)
@@ -40,16 +40,15 @@ import httpx
 from ai_compiler import config
 from ai_compiler.cleaners import dumps_compact
 from ai_compiler.dispatcher import (
-    CLI_PATH_ENV,
     ClaudeCli,
     CliRunner,
+    CodexCli,
     Endpoint,
     RetryPolicy,
     WarmupError,
     Wave,
     WaveResult,
     canonical_json,
-    find_claude_cli,
     run_wave,
 )
 from ai_compiler.formats import list_dataset_files
@@ -294,15 +293,16 @@ async def run_batch(
     return dumps_compact(output_confirmation(target, payload)) + "\n\n" + footer
 
 
-def _endpoint(settings: config.WorkerSettings) -> Endpoint | ClaudeCli:
+def _endpoint(settings: config.WorkerSettings) -> Endpoint | ClaudeCli | CodexCli:
     if settings.execution == "subscription":
-        cli = find_claude_cli()
+        cli = settings.cli_path or config.locate_cli(settings.provider)
         if cli is None:
             raise BatchError(
-                "subscription mode runs workers through the claude CLI, but no executable was found. "
-                f"Set {CLI_PATH_ENV} to the claude binary, put claude on PATH, or set WORKER_API_KEY "
-                "or WORKER_BASE_URL to use a worker API instead."
+                f"{config.missing_cli_message(settings.provider)} Or set WORKER_API_KEY or "
+                "WORKER_BASE_URL to use a worker API instead."
             )
+        if settings.provider == config.CODEX_PROVIDER:
+            return CodexCli(path=cli, model=settings.model)
         return ClaudeCli(path=cli, model=settings.model)
     if settings.model is None:
         raise BatchError("WORKER_MODEL must be set for an OpenAI-compatible worker endpoint")
@@ -318,7 +318,7 @@ def _endpoint(settings: config.WorkerSettings) -> Endpoint | ClaudeCli:
 def _payload(
     plan: Plan,
     settings: config.WorkerSettings,
-    endpoint: Endpoint | ClaudeCli,
+    endpoint: Endpoint | ClaudeCli | CodexCli,
     wave: WaveResult,
     prefix_tokens: int,
 ) -> dict[str, Any]:
@@ -534,7 +534,7 @@ def telemetry_footer(plan: Plan, settings: config.WorkerSettings, wave: WaveResu
     )
     cost = "" if wave.cost_usd is None else f"; list-price estimate ${wave.cost_usd:.4f}"
     line2 = (
-        f"{settings.provider} ({settings.model}): 1 warm-up + {n - 1} calls at concurrency "
+        f"{settings.provider} ({settings.model or 'default model'}): 1 warm-up + {n - 1} calls at concurrency "
         f"{settings.concurrency} in {wave.seconds:.1f}s; {len(wave.results)} of {n} succeeded{cost}."
     )
     return f"{line1}\n{line2}"

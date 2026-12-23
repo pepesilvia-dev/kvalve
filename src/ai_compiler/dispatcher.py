@@ -7,11 +7,13 @@ A ``Wave`` is one shared prefix plus N suffixes. ``run_wave`` sends request 1 al
 it (the warm-up barrier, which writes the prefix into the provider's KV cache), then sends
 requests 2..N concurrently under a semaphore while that cache is hot.
 
-Two transports share that barrier:
+Three transports share that barrier:
 
 - ``Endpoint``: HTTP, against the Anthropic Messages API or an OpenAI-compatible endpoint.
 - ``ClaudeCli``: one headless ``claude -p`` process per request, on the CLI's own login. The
   prefix is the system prompt (``--system-prompt-file``) and the suffix arrives on stdin.
+- ``CodexCli``: one headless ``codex exec`` process per request, on the CLI's own login. The
+  prompt arrives on stdin, prefix first, so every request starts with the same bytes.
 
 Every request is single-turn, with no tool definitions: a system prefix and one user message.
 Logs carry only hashes, token counts, and cache telemetry, never prompt or response text.
@@ -306,6 +308,9 @@ _VSCODE_CLI_GLOB = ".vscode-server/extensions/anthropic.claude-code-*/resources/
 _VSCODE_VERSION = re.compile(r"anthropic\.claude-code-(\d+(?:\.\d+)*)")
 
 
+CODEX_PATH_ENV = "CODEX_CLI_PATH"
+
+
 def _is_executable(path: str) -> bool:
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
@@ -333,6 +338,22 @@ def find_claude_cli(env: dict[str, str] | None = None) -> str | None:
     return max(bundled, key=_extension_version, default=None)
 
 
+def find_codex_cli(env: dict[str, str] | None = None) -> str | None:
+    """Locate the ``codex`` binary: CODEX_CLI_PATH (the only candidate when set), then PATH."""
+    env = os.environ if env is None else env
+    explicit = (env.get(CODEX_PATH_ENV) or "").strip()
+    if explicit:
+        path = os.path.expanduser(explicit)
+        return path if _is_executable(path) else None
+    return shutil.which("codex", path=env.get("PATH"))
+
+
+def _worker_env(base: dict[str, str] | None) -> dict[str, str]:
+    env = dict(os.environ if base is None else base)
+    env["AI_COMPILER_DISABLED"] = "1"  # the worker must never run this project's read guard
+    return env
+
+
 @dataclass(frozen=True)
 class ClaudeCli:
     """Headless Claude Code as a worker transport: no tools, no MCP servers, no settings, no session."""
@@ -358,9 +379,46 @@ class ClaudeCli:
         ]  # fmt: skip
 
     def env(self, base: dict[str, str] | None = None) -> dict[str, str]:
-        env = dict(os.environ if base is None else base)
-        env["AI_COMPILER_DISABLED"] = "1"  # the worker must never run this project's read guard
-        return env
+        return _worker_env(base)
+
+
+@dataclass(frozen=True)
+class CodexCli:
+    """Headless Codex as a worker transport: read-only sandbox, no user config, no saved session.
+
+    ``--ignore-user-config`` keeps the user's MCP servers and profiles out of the worker (auth still
+    comes from CODEX_HOME). The shell, image and web-search tools are switched off. ``codex exec``
+    has no option to replace its own instructions for one run, so the prefix leads the stdin prompt.
+    """
+
+    path: str
+    model: str | None = None  # None: the CLI's own default model
+
+    provider = "codex-cli"
+
+    def argv(self) -> list[str]:
+        argv = [
+            self.path,
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--sandbox", "read-only",
+            "-c", "features.shell_tool=false",
+            "-c", "features.view_image=false",
+            "-c", 'web_search="disabled"',
+        ]  # fmt: skip
+        if self.model:
+            argv += ["--model", self.model]
+        return [*argv, "-"]  # "-": the prompt is read from stdin
+
+    @staticmethod
+    def prompt(wave: Wave, index: int) -> str:
+        return f"{wave.prefix}\n\n{wave.suffixes[index - 1]}"
+
+    def env(self, base: dict[str, str] | None = None) -> dict[str, str]:
+        return _worker_env(base)
 
 
 # ``(argv, stdin, env, cwd) -> (exit code, stdout, stderr)``
@@ -405,6 +463,25 @@ def _clip(message: str, limit: int = 300) -> str:
     return message if len(message) <= limit else message[: limit - 1] + "…"
 
 
+async def _run_worker_process(
+    name: str,
+    argv: list[str],
+    stdin: str,
+    env: dict[str, str],
+    cwd: str,
+    index: int,
+    timeout: float,
+    runner: CliRunner,
+) -> tuple[int, bytes, bytes]:
+    try:
+        return await asyncio.wait_for(runner(argv, stdin.encode("utf-8"), env, cwd), timeout)
+    except TimeoutError:
+        logger.warning("worker idx=%d cli timeout", index)
+        raise WorkerError(index, f"{name} timed out after {timeout:g}s") from None
+    except OSError as e:
+        raise WorkerError(index, f"could not start {name}: {type(e).__name__}") from None
+
+
 async def call_cli(
     cli: ClaudeCli,
     wave: Wave,
@@ -416,14 +493,9 @@ async def call_cli(
 ) -> WorkerResult:
     """One single-turn ``claude -p`` call. Not retried here: the CLI retries API errors itself."""
     started = time.monotonic()
-    stdin = wave.suffixes[index - 1].encode("utf-8")
-    try:
-        code, stdout, stderr = await asyncio.wait_for(runner(cli.argv(prefix_file), stdin, cli.env(), cwd), timeout)
-    except TimeoutError:
-        logger.warning("worker idx=%d cli timeout", index)
-        raise WorkerError(index, f"claude timed out after {timeout:g}s") from None
-    except OSError as e:
-        raise WorkerError(index, f"could not start claude: {type(e).__name__}") from None
+    code, stdout, stderr = await _run_worker_process(
+        "claude", cli.argv(prefix_file), wave.suffixes[index - 1], cli.env(), cwd, index, timeout, runner
+    )
     try:
         data = parse_cli_output(stdout)
     except ValueError:  # includes JSON and Unicode decode errors
@@ -451,6 +523,68 @@ async def call_cli(
         1,
         time.monotonic() - started,
         float(cost) if isinstance(cost, (int, float)) else None,
+    )
+    _log_result(wave, result)
+    return result
+
+
+def parse_codex_events(stdout: bytes) -> tuple[str | None, dict[str, Any] | None, str | None]:
+    """``(final agent message, turn usage, error message)`` from ``codex exec --json`` output.
+
+    The stream is JSON Lines. A run succeeded when it has a ``turn.completed`` event; otherwise
+    the error comes from ``turn.failed`` or the last ``error`` event. Non-JSON lines are skipped.
+    """
+    text = usage = error = None
+    for line in stdout.decode("utf-8", "replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        item = event.get("item")
+        if kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+            text = item.get("text") if isinstance(item.get("text"), str) else text
+        elif kind == "turn.completed":
+            usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+        elif kind == "turn.failed" and isinstance(event.get("error"), dict):
+            error = str(event["error"].get("message") or "turn failed")
+        elif kind == "error":
+            error = str(event.get("message") or "error")
+    return text, usage, error
+
+
+async def call_codex(
+    cli: CodexCli,
+    wave: Wave,
+    index: int,
+    cwd: str,
+    timeout: float,
+    runner: CliRunner,
+) -> WorkerResult:
+    """One single-turn ``codex exec`` call. Not retried here: the CLI retries API errors itself."""
+    started = time.monotonic()
+    code, stdout, stderr = await _run_worker_process(
+        "codex", cli.argv(), cli.prompt(wave, index), cli.env(), cwd, index, timeout, runner
+    )
+    text, usage, error = parse_codex_events(stdout)
+    if usage is None or code != 0:
+        logger.warning("worker idx=%d codex exit=%d without a completed turn", index, code)
+        detail = _clip(error or stderr.decode("utf-8", "replace")) or "no turn.completed event on stdout"
+        raise WorkerError(index, f"codex exited with code {code}: {detail}")
+    count = lambda key: usage.get(key) if isinstance(usage.get(key), int) else 0  # noqa: E731
+    cached = count("cached_input_tokens")
+    result = WorkerResult(
+        index,
+        text or "",
+        None,  # codex exec reports no stop reason
+        max(0, count("input_tokens") - cached),  # input_tokens includes the cached ones
+        cached,
+        count("cache_write_input_tokens"),
+        count("output_tokens"),
+        1,
+        time.monotonic() - started,
     )
     _log_result(wave, result)
     return result
@@ -502,7 +636,7 @@ class WaveResult:
 
 
 async def run_wave(
-    endpoint: Endpoint | ClaudeCli,
+    endpoint: Endpoint | ClaudeCli | CodexCli,
     wave: Wave,
     *,
     concurrency: int,
@@ -515,7 +649,7 @@ async def run_wave(
     """Warm-up barrier, then concurrent fan-out. Raises ``WarmupError`` if request 1 fails.
 
     ``retry``, ``transport`` and ``sleep`` apply to an HTTP ``Endpoint``; ``runner`` replaces the
-    process launcher of a ``ClaudeCli``.
+    process launcher of a ``ClaudeCli`` or ``CodexCli``.
     """
     if concurrency < 1:
         raise ValueError("concurrency must be at least 1")
@@ -530,16 +664,18 @@ async def run_wave(
         concurrency,
     )
     started = time.monotonic()
-    if isinstance(endpoint, ClaudeCli):
-        # The prefix is written once per wave and every worker reads the same file. Workers run
-        # inside the private directory so the CLI finds no project instructions or settings there.
+    if isinstance(endpoint, (ClaudeCli, CodexCli)):
+        # Workers run inside a private directory so the CLI finds no project instructions or
+        # settings there. For claude, the prefix is written there once and every worker reads it.
         workdir = tempfile.mkdtemp(prefix="ai-compiler-wave-")  # 0700
         try:
-            prefix_file = _write_prefix_file(workdir, wave.prefix)
             run = runner or run_cli_process
-            first, rest = await _barrier(
-                wave, lambda i: call_cli(endpoint, wave, i, prefix_file, workdir, timeout, run), concurrency
-            )
+            if isinstance(endpoint, ClaudeCli):
+                prefix_file = _write_prefix_file(workdir, wave.prefix)
+                call = lambda i: call_cli(endpoint, wave, i, prefix_file, workdir, timeout, run)  # noqa: E731
+            else:
+                call = lambda i: call_codex(endpoint, wave, i, workdir, timeout, run)  # noqa: E731
+            first, rest = await _barrier(wave, call, concurrency)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
     else:

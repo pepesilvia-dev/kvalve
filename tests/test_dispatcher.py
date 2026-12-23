@@ -10,6 +10,7 @@ import pytest
 
 from ai_compiler.dispatcher import (
     ClaudeCli,
+    CodexCli,
     Endpoint,
     RetryPolicy,
     WarmupError,
@@ -17,6 +18,8 @@ from ai_compiler.dispatcher import (
     call_worker,
     canonical_json,
     find_claude_cli,
+    find_codex_cli,
+    parse_codex_events,
     run_wave,
     sha256_hex,
 )
@@ -368,3 +371,115 @@ async def test_cli_logs_never_contain_prompt_or_reply_text(caplog, fake_claude):
     await run_wave(ClaudeCli(fake_claude.path), wave, concurrency=2, timeout=30)
     assert "SECRET" not in caplog.text
     assert "provider=claude-cli" in caplog.text and wave.prefix_sha256[:12] in caplog.text
+
+
+# --- codex-cli adapter ------------------------------------------------------------------
+
+
+def test_find_codex_cli_prefers_env_then_path(tmp_path):
+    (tmp_path / "bin").mkdir()
+    on_path = tmp_path / "bin" / "codex"
+    explicit = tmp_path / "my-codex"
+    for path in (on_path, explicit):
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+    assert find_codex_cli({"PATH": str(tmp_path / "bin")}) == str(on_path)
+    assert find_codex_cli({"PATH": str(tmp_path / "bin"), "CODEX_CLI_PATH": str(explicit)}) == str(explicit)
+    # A wrong CODEX_CLI_PATH is not silently replaced by the codex on PATH.
+    assert find_codex_cli({"PATH": str(tmp_path / "bin"), "CODEX_CLI_PATH": str(tmp_path / "nope")}) is None
+    assert find_codex_cli({"PATH": str(tmp_path / "empty")}) is None
+
+
+def test_codex_argv_isolates_the_worker():
+    assert CodexCli("/opt/codex").argv() == [
+        "/opt/codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
+        "--sandbox", "read-only",
+        "-c", "features.shell_tool=false", "-c", "features.view_image=false", "-c", 'web_search="disabled"',
+        "-",
+    ]  # fmt: skip
+    argv = CodexCli("/opt/codex", model="gpt-5.5-mini").argv()
+    assert argv[-3:] == ["--model", "gpt-5.5-mini", "-"]
+    assert CodexCli("/opt/codex").env({"PATH": "/bin"}) == {"PATH": "/bin", "AI_COMPILER_DISABLED": "1"}
+    wave = wave_of(2, prefix="RUBRIC")
+    assert CodexCli.prompt(wave, 2) == "RUBRIC\n\nitem 2"  # prefix first, so every request shares it
+
+
+def test_parse_codex_events():
+    ok = b"\n".join(
+        json.dumps(e).encode()
+        for e in [
+            {"type": "thread.started", "thread_id": "t"},
+            {"type": "item.completed", "item": {"type": "error", "message": "warning", "severity": "warning"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "draft"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "final"}},
+            {"type": "turn.completed", "usage": {"input_tokens": 9, "cached_input_tokens": 4, "output_tokens": 2}},
+        ]
+    )
+    assert parse_codex_events(b"banner line\n" + ok) == (
+        "final", {"input_tokens": 9, "cached_input_tokens": 4, "output_tokens": 2}, None
+    )
+    failed = b'{"type":"error","message":"Reconnecting"}\n{"type":"turn.failed","error":{"message":"quota"}}\n'
+    assert parse_codex_events(failed) == (None, None, "quota")
+    assert parse_codex_events(b"") == (None, None, None)
+
+
+async def test_codex_wave_runs_real_processes_behind_the_barrier_and_cleans_up(fake_codex):
+    wave = wave_of(6, prefix="RUBRIC é\n" * 40)
+    result = await run_wave(CodexCli(fake_codex.path), wave, concurrency=3, timeout=30)
+
+    calls = fake_codex.calls()
+    assert calls[0]["index"] == 1 and sorted(c["index"] for c in calls) == [1, 2, 3, 4, 5, 6]
+    expected = {i: sha256_hex(CodexCli.prompt(wave, i)) for i in range(1, 7)}
+    assert {c["index"]: c["stdin_sha256"] for c in calls} == expected  # prefix + suffix, byte for byte
+    assert {c["disabled"] for c in calls} == {"1"}
+    assert all(c["argv"][:2] == ["exec", "--json"] and "--ignore-user-config" in c["argv"] for c in calls)
+    (workdir,) = {os.path.realpath(c["cwd"]) for c in calls}  # one private directory per wave
+    assert os.path.basename(workdir).startswith("ai-compiler-wave-")
+    assert not os.path.exists(workdir)  # removed after the wave
+
+    assert [r.index for r in result.results] == [1, 2, 3, 4, 5, 6] and not result.errors
+    assert [json.loads(r.text) for r in result.results] == [{"seen": [i]} for i in range(1, 7)]
+    # input_tokens includes the cached ones: split them.
+    assert (result.cache_read_tokens, result.input_tokens) == (5 * 4608, 5000 + 5 * (5000 - 4608))
+    assert (result.output_tokens, result.cost_usd) == (42, None)
+
+
+async def test_codex_warm_up_failure_aborts_the_wave(fake_codex, monkeypatch):
+    monkeypatch.setenv("FAKE_CODEX_FAIL", "crash")
+    with pytest.raises(WarmupError, match="codex exited with code 1: 401 Unauthorized: run codex login"):
+        await run_wave(CodexCli(fake_codex.path), wave_of(4), concurrency=2, timeout=30)
+    assert len(fake_codex.calls()) == 1  # nothing was fanned out
+
+
+async def test_codex_errors_and_timeouts_are_reported_per_request():
+    completed = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1}})
+    answer = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}})
+
+    async def runner(argv, stdin, env, cwd):
+        i = int(stdin.decode().rsplit("item ", 1)[1])
+        if i == 2:
+            return 1, b'{"type":"turn.failed","error":{"message":"usage limit reached"}}\n', b""
+        if i == 3:
+            await asyncio.sleep(5)
+        if i == 4:
+            raise FileNotFoundError("codex")
+        if i == 5:
+            return 2, b"", b"error: unexpected argument '--ephemeral'\n"
+        return 0, f"{answer}\n{completed}\n".encode(), b""
+
+    result = await run_wave(CodexCli("codex"), wave_of(6), concurrency=5, timeout=0.2, runner=runner)
+    assert [r.index for r in result.results] == [1, 6] and result.results[0].text == "ok"
+    assert result.errors == {
+        2: "codex exited with code 1: usage limit reached",
+        3: "codex timed out after 0.2s",
+        4: "could not start codex: FileNotFoundError",
+        5: "codex exited with code 2: error: unexpected argument '--ephemeral'",
+    }
+
+
+async def test_codex_logs_never_contain_prompt_or_reply_text(caplog, fake_codex):
+    caplog.set_level("DEBUG", logger="ai_compiler")
+    wave = Wave("SECRET-PREFIX", ("item 1 SECRET-A", "SECRET-B item 2"))
+    await run_wave(CodexCli(fake_codex.path), wave, concurrency=2, timeout=30)
+    assert "SECRET" not in caplog.text
+    assert "provider=codex-cli" in caplog.text and wave.prefix_sha256[:12] in caplog.text

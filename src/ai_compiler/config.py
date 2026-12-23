@@ -5,8 +5,11 @@ here so the cost envelope of each tool is visible in one place.
 """
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+
+from ai_compiler.dispatcher import CLI_PATH_ENV, CODEX_PATH_ENV, find_claude_cli, find_codex_cli
 
 # --- inspect_dataset routing -------------------------------------------------
 
@@ -78,7 +81,7 @@ TELEMETRY_MIN_CHUNKS = 4
 # --- batch_compile workers ---------------------------------------------------
 
 # Requests 2..N in flight at once (request 1 always runs alone first: the warm-up barrier).
-# Subscription mode starts one claude process per request, so it defaults lower.
+# Subscription mode starts one CLI process per request, so it defaults lower.
 # WORKER_CONCURRENCY in the environment overrides either default.
 WORKER_CONCURRENCY = 8
 CLI_CONCURRENCY = 4
@@ -95,9 +98,38 @@ ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5"
 OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 # Bearer token sent when only WORKER_BASE_URL is set (local routers usually ignore it).
 LOCAL_BEARER_TOKEN = "sk-local"
-# Subscription mode: headless Claude Code workers on the CLI's own login.
+# Subscription mode: headless CLI workers on the CLI's own login.
 CLI_PROVIDER = "claude-cli"
 CLI_DEFAULT_MODEL = "haiku"
+CODEX_PROVIDER = "codex-cli"
+CODEX_DEFAULT_MODEL = None  # the codex CLI's own default
+
+API_PROVIDERS = ("anthropic", "openai")
+CLI_PROVIDERS = (CLI_PROVIDER, CODEX_PROVIDER)
+PROVIDERS = ("auto", *API_PROVIDERS, *CLI_PROVIDERS)
+
+# provider -> (binary name, path variable, locator)
+_CLIS = {
+    CLI_PROVIDER: ("claude", CLI_PATH_ENV, find_claude_cli),
+    CODEX_PROVIDER: ("codex", CODEX_PATH_ENV, find_codex_cli),
+}
+
+# ``(cli provider, env) -> absolute path or None``; replaceable in tests.
+CliLocator = Callable[[str, dict[str, str]], str | None]
+
+
+def locate_cli(provider: str, env: dict[str, str] | None = None) -> str | None:
+    env = os.environ if env is None else env
+    return _CLIS[provider][2](env)
+
+
+def missing_cli_message(provider: str, env: dict[str, str] | None = None) -> str:
+    name, var, _ = _CLIS[provider]
+    env = os.environ if env is None else env
+    if (env.get(var) or "").strip():
+        return f"{var} is set to {env[var].strip()!r}, which is not an executable {name} binary."
+    where = "PATH or the VS Code extension" if provider == CLI_PROVIDER else "PATH"
+    return f"WORKER_PROVIDER={provider} needs the {name} CLI, but it was not found on {where}. Set {var} to the binary."
 
 
 @dataclass(frozen=True)
@@ -105,37 +137,62 @@ class WorkerSettings:
     """How ``batch_compile`` executes, resolved from the environment at call time."""
 
     execution: str  # "api" or "subscription"
-    provider: str  # "anthropic", "openai" (OpenAI-compatible) or "claude-cli" (subscription)
+    provider: str  # "anthropic"/"openai" (api) or "claude-cli"/"codex-cli" (subscription)
     concurrency: int
-    model: str | None = None  # None: WORKER_MODEL unset on a provider with no default
+    model: str | None = None  # None: no default for the provider (openai) or the CLI's own (codex)
     base_url: str | None = None  # api mode only
     api_key: str | None = None  # api mode only
+    cli_path: str | None = None  # subscription mode: the located binary (None: locate at call time)
 
 
-def worker_settings(env: dict[str, str] | None = None) -> WorkerSettings:
+def worker_settings(env: dict[str, str] | None = None, locate: CliLocator | None = None) -> WorkerSettings:
     """Read WORKER_API_KEY, WORKER_BASE_URL, WORKER_MODEL, WORKER_PROVIDER and WORKER_CONCURRENCY.
 
-    API mode whenever WORKER_API_KEY or WORKER_BASE_URL is set; otherwise subscription mode,
-    which runs the same wave through headless ``claude`` processes.
+    WORKER_PROVIDER is ``auto`` (the default), ``anthropic``, ``openai``, ``claude-cli`` or
+    ``codex-cli``. ``auto`` picks API mode whenever WORKER_API_KEY or WORKER_BASE_URL is set;
+    otherwise subscription mode through the ``claude`` CLI if it is found, else the ``codex`` CLI.
+    A CLI path variable (CLAUDE_CLI_PATH, CODEX_CLI_PATH) that is set but wrong is an error, never
+    skipped over. Raises ``ValueError`` with the fix when no worker can run.
     """
     env = os.environ if env is None else env
+    locate = locate or locate_cli
     get = lambda name: (env.get(name) or "").strip() or None  # noqa: E731 - blank means unset
     api_key, base_url, model = get("WORKER_API_KEY"), get("WORKER_BASE_URL"), get("WORKER_MODEL")
     concurrency = get("WORKER_CONCURRENCY")
     if concurrency is not None and not (concurrency.isdigit() and int(concurrency) >= 1):
         raise ValueError(f"WORKER_CONCURRENCY must be a whole number of at least 1, got {concurrency!r}")
-    if api_key is None and base_url is None:
+    provider = (get("WORKER_PROVIDER") or "auto").lower()
+    if provider not in PROVIDERS:
+        raise ValueError(f"WORKER_PROVIDER must be one of {', '.join(PROVIDERS)}; got {provider!r}")
+
+    if provider in CLI_PROVIDERS or (provider == "auto" and api_key is None and base_url is None):
+        if provider == "auto":
+            for candidate in CLI_PROVIDERS:
+                if (path := locate(candidate, env)) is not None:
+                    provider = candidate
+                    break
+                if get(_CLIS[candidate][1]) is not None:  # a wrong path variable is reported
+                    raise ValueError(missing_cli_message(candidate, env))
+            else:
+                raise ValueError(
+                    "no worker is available: set WORKER_API_KEY or WORKER_BASE_URL for API mode, or "
+                    f"install and log in to the claude or codex CLI (or set {CLI_PATH_ENV} / "
+                    f"{CODEX_PATH_ENV}) for subscription mode."
+                )
+        elif (path := locate(provider, env)) is None:
+            raise ValueError(missing_cli_message(provider, env))
+        default_model = CLI_DEFAULT_MODEL if provider == CLI_PROVIDER else CODEX_DEFAULT_MODEL
         return WorkerSettings(
             execution="subscription",
-            provider=CLI_PROVIDER,
+            provider=provider,
             concurrency=int(concurrency or CLI_CONCURRENCY),
-            model=model or CLI_DEFAULT_MODEL,
+            model=model or default_model,
+            cli_path=path,
         )
 
-    provider = (get("WORKER_PROVIDER") or "").lower() or None
-    if provider not in (None, "anthropic", "openai"):
-        raise ValueError(f"WORKER_PROVIDER must be 'anthropic' or 'openai', got {provider!r}")
-    if provider is None:
+    if api_key is None and base_url is None:
+        raise ValueError(f"WORKER_PROVIDER={provider} needs WORKER_API_KEY or WORKER_BASE_URL")
+    if provider == "auto":
         if base_url is not None:
             host = urlsplit(base_url).hostname or ""
             provider = "anthropic" if "anthropic" in host else "openai"

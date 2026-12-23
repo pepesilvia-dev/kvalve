@@ -160,3 +160,64 @@ def fake_claude(tmp_path: Path):
             return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     return Fake
+
+
+FAKE_CODEX = r"""#!{python}
+# Stand-in for `codex exec --json -`: records how it was called, then streams JSONL events.
+import hashlib, json, os, re, sys
+
+argv = sys.argv[1:]
+prompt = sys.stdin.read()
+m = re.search(r'<(?:slice|question) index="(\d+)"', prompt) or re.search(r"item (\d+)", prompt)
+index = int(m.group(1))
+record = {{
+    "argv": argv,
+    "index": index,
+    "stdin_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+    "cwd": os.getcwd(),
+    "disabled": os.environ.get("AI_COMPILER_DISABLED"),
+}}
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(record) + "\n")
+
+def emit(event):
+    print(json.dumps(event), flush=True)
+
+emit({{"type": "thread.started", "thread_id": "t-1"}})
+emit({{"type": "turn.started"}})
+fail = os.environ.get("FAKE_CODEX_FAIL", "")
+if fail == "crash" or fail == str(index):
+    emit({{"type": "error", "message": "Reconnecting... 1/5"}})
+    emit({{"type": "turn.failed", "error": {{"message": "401 Unauthorized: run codex login"}}}})
+    sys.exit(1)
+emit({{"type": "item.completed", "item": {{"id": "item_0", "type": "reasoning", "text": "thinking"}}}})
+emit({{"type": "item.completed", "item": {{"id": "item_1", "type": "agent_message", "text": json.dumps({{"seen": [index]}})}}}})
+first = index == 1
+emit({{"type": "turn.completed", "usage": {{
+    "input_tokens": 5000,
+    "cached_input_tokens": 0 if first else 4608,
+    "output_tokens": 7,
+    "reasoning_output_tokens": 3,
+}}}})
+"""
+
+
+@pytest.fixture
+def fake_codex(tmp_path: Path):
+    """An executable that behaves like ``codex exec --json -``; ``.calls()`` lists its runs."""
+    directory = tmp_path / "fake-codex"
+    directory.mkdir()
+    script = directory / "codex"
+    script.write_text(FAKE_CODEX.format(python=sys.executable), encoding="utf-8")
+    script.chmod(0o755)
+
+    class Fake:
+        path = str(script)
+
+        @staticmethod
+        def calls() -> list[dict]:
+            log = directory / "calls.jsonl"
+            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    return Fake
