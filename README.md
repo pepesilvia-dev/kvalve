@@ -7,7 +7,22 @@ Coding agents that open a raw dataset burn their context window on markup, nulls
 
 ## Quick start
 
-Requires [uv](https://docs.astral.sh/uv/). uv fetches Python 3.12+ itself if needed.
+Requires [uv](https://docs.astral.sh/uv/). uv fetches Python 3.12+ itself if needed. One command registers the server and the read guard:
+
+```bash
+uvx kvalve install claude    # Claude Code
+uvx kvalve install codex     # Codex CLI
+uvx kvalve install --all     # every agent it finds
+```
+
+- **`claude`** adds `mcpServers.kvalve` to `~/.claude.json` and merges a `PreToolUse` (`Read|Bash`) `kvalve-hook` entry into `~/.claude/settings.json`. Restart Claude Code to load them.
+- **`codex`** adds `[mcp_servers.kvalve]` and `[features] hooks = true` to `~/.codex/config.toml` and writes the `Bash` hook to `~/.codex/hooks.json`. When no `claude` binary is on `PATH`, it also sets `WORKER_PROVIDER = "codex-cli"` so the workers run on your Codex login. Codex runs a new hook only after you trust it: start `codex`, run `/hooks` once and approve `kvalve-hook`. If you use the Codex VS Code extension, do this step in a terminal with `codex --no-daemon`.
+
+The installer merges into your existing files. Other servers, hooks, settings, TOML comments and any `env` values you set are kept, and a second run changes nothing. A file that does not parse is reported and left untouched. If you have run `uv tool install kvalve`, it writes the faster direct `kvalve` and `kvalve-hook` commands; otherwise it writes `uvx` commands, so nothing has to be installed first. `--worker-provider <name>` sets `WORKER_PROVIDER` explicitly, and `auto` removes it. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honoured.
+
+#### Manual setup
+
+To configure Claude Code by hand, or for a single project:
 
 **1. Register the server.** Add this to `.mcp.json` in your project:
 
@@ -48,11 +63,13 @@ Or from the command line: `claude mcp add kvalve -- uvx kvalve`.
 
 Keep the server name `kvalve`: the hook's denial message tells the agent to call `mcp__kvalve__inspect_dataset` and `mcp__kvalve__batch_compile`.
 
-That's it. With no API variables set, workers run as headless `claude -p` processes on your existing Claude Code login. No API key is needed.
+For Codex, the manual equivalent is the TOML and `hooks.json` in [Codex CLI](#codex-cli).
+
+That's it. With no API variables set, workers run as headless `claude -p` processes on your existing Claude Code login (or `codex exec` processes on your Codex login). No API key is needed.
 
 > **Latest code from GitHub:** to run the `master` branch instead of the PyPI release, use `uvx --from git+https://github.com/pepesilvia-dev/kvalve kvalve` for the server (`"args": ["--from", "git+https://github.com/pepesilvia-dev/kvalve", "kvalve"]`) and `uvx --from git+https://github.com/pepesilvia-dev/kvalve kvalve-hook` for the hook.
 
-> **Fastest hook:** the hook runs on every `Read` and `Bash` call. To skip uvx's startup work, install once with `uv tool install kvalve` (or `uv tool install git+https://github.com/pepesilvia-dev/kvalve`) and use `"command": "kvalve"` (no `args`) for the server and `"command": "kvalve-hook"` for the hook.
+> **Fastest hook:** the hook runs on every `Read` and `Bash` call. To skip uvx's startup work, install once with `uv tool install kvalve` (or `uv tool install git+https://github.com/pepesilvia-dev/kvalve`) and run `kvalve install claude` (or `codex`) again: it switches both entries to the direct `kvalve` and `kvalve-hook` commands. By hand, use `"command": "kvalve"` (no `args`) for the server and `"command": "kvalve-hook"` for the hook.
 
 ### How it works in practice
 
@@ -106,22 +123,48 @@ Workers are chosen from the server's environment on every call. Add an `env` obj
 | OpenAI API | `{"WORKER_API_KEY": "${OPENAI_API_KEY}", "WORKER_MODEL": "<model id>"}` |
 | OpenRouter | `{"WORKER_BASE_URL": "https://openrouter.ai/api/v1", "WORKER_API_KEY": "${OPENROUTER_API_KEY}", "WORKER_MODEL": "<model id from openrouter.ai/models>"}` |
 | LiteLLM proxy | `{"WORKER_BASE_URL": "http://localhost:4000/v1", "WORKER_MODEL": "<model_name from your LiteLLM config>"}` (add `WORKER_API_KEY` if the proxy has a master key) |
-| Codex CLI subscription (experimental) | `{"WORKER_PROVIDER": "codex-cli"}` |
+| Codex CLI subscription | `{"WORKER_PROVIDER": "codex-cli"}` |
 
 Claude Code expands `${VAR}` in `.mcp.json`, so API keys stay in your shell environment instead of the file. **Cursor** reads the same `mcpServers` block from `~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project). Put keys in the user-level file, which lives outside any repository.
 
-### Codex CLI (experimental)
+### Codex CLI
 
-The `codex-cli` adapter runs each worker as a headless `codex exec` process on your Codex login (`codex login`). The test suite covers it against a mocked `codex` binary, but none of the benchmark runs below used it, and its interface may change. `codex exec` cannot replace its own instructions per run, so prefix caching relies on OpenAI's automatic caching of the shared start of the prompt, and the telemetry footer has no cost estimate. Without `WORKER_PROVIDER`, Codex is picked automatically only when no `claude` binary is found.
+The `codex-cli` adapter runs each worker as a headless `codex exec` process on your Codex login (`codex login`). It has been run end to end on the 300-email Enron benchmark: 25 of 25 slices merged after a 93.5 s worker wave, with 51,584 cached input tokens and 300 / 300 unique records (see [Benchmark](#codex-cli-workers)). `codex exec` cannot replace its own instructions per run, so prefix caching relies on OpenAI's automatic caching of the shared start of the prompt, and the telemetry footer has no cost estimate. Without `WORKER_PROVIDER`, Codex is picked automatically only when no `claude` binary is found.
 
-When Codex is also the outer agent, register the server in `~/.codex/config.toml`:
+`uvx kvalve install codex` writes all of the following. To set it up by hand, register the server and turn on hooks in `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.kvalve]
 command = "uvx"
 args = ["kvalve"]
 env = { WORKER_PROVIDER = "codex-cli" }
+
+[features]
+hooks = true
 ```
+
+Use `hooks = true`. The older `codex_hooks` flag is deprecated. Then add the read guard to `~/.codex/hooks.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uvx --from kvalve kvalve-hook",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**Trust the hook once.** Codex does not run a new or changed hook until you approve it. Start `codex`, run `/hooks` and trust the `kvalve-hook` entry. If you use the Codex VS Code extension, run `codex --no-daemon` in a terminal for this step. Codex calls the hook with `tool_name` `Bash`; the hook also accepts Codex's `shell` and `local_shell` tool names and their argv-list commands.
 
 Codex workers start with `--ignore-user-config`, so they never load this server (or any other MCP server) themselves.
 
@@ -144,13 +187,29 @@ The same task on the same 300 Enron emails, with `claude-opus-5-5` as the main a
 
 Worker usage for the KValve run: 179,870 input and 67,129 output tokens, a $0.08 list-price equivalent.
 
+### Codex CLI workers
+
+The same 300 Enron emails and classification task through `batch_compile` with `WORKER_PROVIDER=codex-cli`, on the Codex CLI's default model and a Codex subscription login. The figures are from the run's own telemetry.
+
+| | Codex CLI workers |
+|---|---:|
+| Slices merged | 25 of 25 |
+| Worker wave duration (warm-up + fan-out) | 93.5 s |
+| Cleaned data | 85,018 tokens |
+| Worker input tokens | 299,523 |
+| Cached input tokens | 51,584 (14.7% of input) |
+| Worker output tokens | 11,640 |
+| Unique records returned | 300 / 300 (one per `email_id`) |
+
+Codex caching is automatic, keyed on the shared start of each prompt. The MapReduce rubric prefix here is 529 tokens, so most of each worker's input is its own data slice, which cannot be cached.
+
 ### Compression across datasets
 
 Three datasets, measured with KValve's own cleaner and packer (tiktoken `o200k_base` counts; timings on one WSL2 machine). "Reply" is what the agent receives from `inspect_dataset` instead of the raw file.
 
 | Dataset | Size | Raw tokens | Cleaned tokens | Slices | `inspect_dataset` reply | Local clean + pack | Agent run (subscription, `haiku`) |
 |---|---:|---:|---:|---:|---:|---:|---|
-| 300 emails (Enron corpus, JSON) | 312 KB | 95,784 | 85,018 (−11%) | 25 | 268 tokens (357× smaller) | 0.04 s | `batch_compile`: 25 of 25 slices merged |
+| 300 emails (Enron corpus, JSON) | 312 KB | 95,784 | 85,018 (−11%) | 25 | 268 tokens (357× smaller) | 0.04 s | `batch_compile`: 25 of 25 slices merged (also 25 of 25 on Codex CLI workers) |
 | 150 GitHub issues (messy JSON) | 372 KB | 108,467 | 101,852 (−6%) | 12 | 280 tokens (387× smaller) | 0.04 s | `batch_compile`: 12 of 12 slices merged |
 | Production incident log | 348 KB | 125,604 | 125,597 (0%) | 7 | 252 tokens (498× smaller) | 0.12 s | `inspect_dataset` → local Python script: 3,200 / 3,200 lines accounted for in 94.0 s |
 
@@ -206,7 +265,7 @@ Every mode runs the same barrier: request 1 alone to warm the KV cache, then req
 
 - **API mode:** the prefix is serialized canonically and hashed with SHA-256. Request 1 runs alone to warm the KV cache; requests 2..N then run concurrently, with exponential backoff on 429, 5xx and transport errors. The prefix carries `cache_control` on Anthropic and a `prompt_cache_key` derived from its hash on OpenAI-compatible endpoints. If request 1 fails, the batch is aborted. Failures in requests 2..N are listed under `failed`. On `api.anthropic.com`, supported models also send server-side refusal fallbacks (`fallbacks: "default"`). Workers get one turn and no tools.
 - **Subscription mode, `claude-cli`** (the default when neither `WORKER_API_KEY` nor `WORKER_BASE_URL` is set and `claude` is found): the same warm-up barrier and fan-out, run through headless Claude Code on the CLI's own login. Each request is one `claude -p` process with no tools, no MCP servers, no settings and no saved session. The prefix is written once per wave to an owner-only temporary file and passed as the system prompt (`--system-prompt-file`); the suffix goes in on stdin; the temporary directory is deleted when the wave ends. The call returns the same merged payload as API mode, with `"execution":"subscription"` and `"provider":"claude-cli"`. From 4 chunks on, a 2-line telemetry footer follows the JSON after a blank line: measured input, cache-read and output tokens, then the run shape, duration and the CLI's list-price cost estimate. The CLI retries API errors itself, so a failed worker is not retried again; it is listed under `failed`. If request 1 fails, the batch is aborted.
-- **Subscription mode, `codex-cli`** (experimental): the same barrier and payload (`"provider":"codex-cli"`), one `codex exec --json -` process per request. Each worker runs with `--ephemeral --skip-git-repo-check --ignore-user-config --sandbox read-only`, with the shell, image and web-search tools switched off, in a private temporary directory that is deleted when the wave ends. The shared prefix leads the stdin prompt, byte for byte, followed by the suffix. The footer reports Codex's measured input, cached and output tokens, and no cost estimate.
+- **Subscription mode, `codex-cli`**: the same barrier and payload (`"provider":"codex-cli"`), one `codex exec --json -` process per request. Each worker runs with `--ephemeral --skip-git-repo-check --ignore-user-config --sandbox read-only`, with the shell, image and web-search tools switched off, in a private temporary directory that is deleted when the wave ends. The shared prefix leads the stdin prompt, byte for byte, followed by the suffix. The footer reports Codex's measured input, cached and output tokens, and no cost estimate.
 
 </details>
 
@@ -238,11 +297,11 @@ The file is written atomically with `0600` permissions, and the path is checked 
 
 ## Read guard hook
 
-[src/kvalve/hook.py](src/kvalve/hook.py) is a Claude Code `PreToolUse` hook on `Read` and `Bash`. It uses only the standard library, and is installed as the `kvalve-hook` command.
+[src/kvalve/hook.py](src/kvalve/hook.py) is a `PreToolUse` hook for Claude Code (on `Read` and `Bash`) and Codex (on `Bash`, configured in `~/.codex/hooks.json`). It uses only the standard library, and is installed as the `kvalve-hook` command. `kvalve install` sets it up for either agent.
 
-It denies calls that would dump a large data file into the agent's context, and the denial tells the agent to use `inspect_dataset` or `batch_compile` instead. A file counts as large data when it is over 25,600 bytes and has one of these extensions: `.json`, `.jsonl`, `.csv`, `.tsv`, `.xml`, `.html`, `.mbox`, `.eml`, `.log`, `.txt`.
+It denies calls that would dump a large data file into the agent's context. The denial tells the agent not to retry through `python`, `jq`, `head`, `tail`, `awk` or `sed`, and to call `mcp__kvalve__inspect_dataset` immediately, then `batch_compile` or a local script, depending on the task. A file counts as large data when it is over 25,600 bytes and has one of these extensions: `.json`, `.jsonl`, `.csv`, `.tsv`, `.xml`, `.html`, `.mbox`, `.eml`, `.log`, `.txt`.
 
-- **Denied:** a `Read` with no `limit` or a `limit` above 200 lines, and `cat`/`head`/`tail`/`jq`/`less`/`more` on such a file in `Bash`, whether the file is an argument or comes in through `<`.
+- **Denied:** a `Read` with no `limit` or a `limit` above 200 lines, and `cat`/`head`/`tail`/`jq`/`less`/`more` on such a file in a shell command, whether the file is an argument or comes in through `<`. Shell commands arrive as tool `Bash` (Claude Code and Codex) or Codex's `shell`/`local_shell`, as a string or an argv list such as `["bash", "-lc", "cat data.json"]`; a `workdir` in the tool input is honoured.
 - **Allowed:** a `Read` with a `limit` of 200 lines or fewer (with `offset` to start anywhere, such as the end of a log), Bash commands whose stdout goes to a file (`head -n 1000 big.csv > sample.csv`), code and config files, small files, directories and missing paths (so the tool reports its own error). Files under a `tool-results/` directory inside Claude Code's own `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR/projects/`) are also allowed: that is where Claude Code spills oversized tool output for the agent to read back.
 - `head`/`tail` get no line-count exemption, because a single line of minified JSON can be megabytes.
 - **Fails open:** input it cannot parse, an internal error or a timeout allows the call.

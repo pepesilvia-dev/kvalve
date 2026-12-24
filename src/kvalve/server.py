@@ -76,7 +76,11 @@ def run() -> None:
 
 
 def main() -> None:
-    """Console entry point (``kvalve``): serve both tools over stdio."""
+    """Console entry point: ``kvalve`` serves both tools over stdio; ``kvalve install ...`` configures agents."""
+    if sys.argv[1:2] == ["install"]:
+        from kvalve.install import main as install_main  # imported lazily: the server never needs it
+
+        sys.exit(install_main(sys.argv[2:]))
     # stdout carries the MCP stdio protocol; all logging goes to stderr.
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     run()

@@ -44,6 +44,8 @@ def assert_denied(decision: dict | None, path: Path | None = None) -> None:
     assert "inspect_dataset" in out["permissionDecisionReason"]
     assert "batch_compile" in out["permissionDecisionReason"]
     assert "offset" in out["permissionDecisionReason"] and "limit" in out["permissionDecisionReason"]
+    assert "Do NOT try python, jq, head, tail, awk, or sed workarounds" in out["permissionDecisionReason"]
+    assert "call inspect_dataset (mcp__kvalve__inspect_dataset) immediately" in out["permissionDecisionReason"]
     if path is not None:
         assert str(path) in out["permissionDecisionReason"]
 
@@ -185,6 +187,73 @@ def test_bash_harmless_commands_are_allowed(tmp_path, command):
     make(tmp_path / "big.json", BIG)
     make(tmp_path / "small.log", 100)
     assert bash(command, tmp_path) is None
+
+
+# --- Codex shell tools ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tool", sorted(hook.SHELL_TOOLS))
+def test_every_shell_tool_name_is_checked(tmp_path, tool):
+    f = make(tmp_path / "big.json", BIG)
+    decision = hook.decide({"tool_name": tool, "tool_input": {"command": "cat big.json"}, "cwd": str(tmp_path)})
+    assert_denied(decision, f)
+    assert f"Blocked a full {tool} of" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["bash", "-lc", "cat big.json"],
+        ["/bin/bash", "-c", "cd sub/.. && head -n 5 big.json"],
+        ["sh", "-c", "jq . < big.json"],
+        ["cat", "big.json"],
+        ["/usr/bin/tail", "-n", "20", "big.json"],
+    ],
+)
+def test_argv_list_commands_are_checked(tmp_path, argv):
+    (tmp_path / "sub").mkdir()
+    f = make(tmp_path / "big.json", BIG)
+    assert_denied(hook.decide({"tool_name": "shell", "tool_input": {"command": argv}, "cwd": str(tmp_path)}), f)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["bash", "-lc", "ls -la"], ["bash", "-lc", "cat big.json > copy.json"], ["python3", "big.json"], [], ["cat", 3]],
+)
+def test_harmless_or_malformed_argv_lists_pass(tmp_path, argv):
+    make(tmp_path / "big.json", BIG)
+    assert hook.decide({"tool_name": "shell", "tool_input": {"command": argv}, "cwd": str(tmp_path)}) is None
+
+
+@pytest.mark.parametrize("key", ["workdir", "working_directory"])
+def test_shell_workdir_sets_the_base_for_relative_paths(tmp_path, key):
+    f = make(tmp_path / "data" / "big.json", BIG)
+    tool_input = {"command": ["bash", "-lc", "cat big.json"], key: "data"}
+    assert_denied(hook.decide({"tool_name": "local_shell", "tool_input": tool_input, "cwd": str(tmp_path)}), f)
+    # Without the workdir the relative path names a missing file, which falls through.
+    assert hook.decide({"tool_name": "local_shell", "tool_input": {"command": "cat big.json"}, "cwd": str(tmp_path)}) is None
+
+
+def test_cmd_key_is_accepted_as_the_command(tmp_path):
+    f = make(tmp_path / "big.json", BIG)
+    assert_denied(hook.decide({"tool_name": "Bash", "tool_input": {"cmd": "head big.json"}, "cwd": str(tmp_path)}), f)
+
+
+def test_codex_bash_event_is_denied_end_to_end(tmp_path):
+    # The shape Codex sends to a "Bash" matcher: a string command and Codex's own fields.
+    f = make(tmp_path / "data" / "enron.json", BIG)
+    event = {
+        "session_id": "s",
+        "turn_id": "t",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cat data/enron.json | head -n 5"},
+        "cwd": str(tmp_path),
+        "permission_mode": "default",
+    }
+    proc = run_hook(json.dumps(event))
+    assert proc.returncode == 0
+    assert_denied(json.loads(proc.stdout), f)
 
 
 # --- other events and the process contract ---------------------------------------

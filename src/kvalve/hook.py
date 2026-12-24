@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude Code PreToolUse hook: keep large raw datasets out of the agent's context window.
+"""PreToolUse hook for Claude Code and Codex: keep large raw datasets out of the agent's context window.
 
 Stdlib only, so it runs under any ``python3`` without the project environment. Installed
 with the package as the ``kvalve-hook`` command.
@@ -8,18 +8,21 @@ It denies two kinds of tool call when they would dump a large data file into con
 
 * ``Read`` of a data file (see ``DATA_EXTENSIONS``) larger than ``MAX_BYTES``, unless the
   read is bounded: ``limit`` set to 1..``MAX_BOUNDED_LINES`` lines.
-* ``Bash`` commands that run ``cat``/``head``/``tail``/``jq``/``less``/``more`` on such a
-  file, as an argument or through ``<`` input redirection. A command whose stdout is
-  redirected to a file writes nothing into context and is allowed.
+* Shell commands (tool ``Bash``, or Codex's ``shell``/``local_shell``) that run
+  ``cat``/``head``/``tail``/``jq``/``less``/``more`` on such a file, as an argument or
+  through ``<`` input redirection. A command whose stdout is redirected to a file writes
+  nothing into context and is allowed. The command may be a string or an argv list
+  (``["bash", "-lc", "cat big.json"]``), and a ``workdir`` in the tool input sets the
+  directory relative paths are resolved from.
 
 A denial tells the agent to call the kvalve MCP tools (``inspect_dataset`` or
-``batch_compile``) instead. Everything else passes through untouched: code and config files,
+``batch_compile``) instead, and not to retry the read through another shell command. Everything else passes through untouched: code and config files,
 small files, missing paths (so the tool reports its own error), directories, and the
 ``tool-results/`` files where Claude Code itself spills oversized tool output (those hold
 output the agent already produced, and it is told to read them back).
 
 The hook fails open: unparseable input or an unexpected error allows the call. It never
-writes the payload anywhere. Setting ``KVALVE_DISABLED=1`` in Claude Code's environment
+writes the payload anywhere. Setting ``KVALVE_DISABLED=1`` in the agent's environment
 turns it off.
 """
 
@@ -39,6 +42,9 @@ DATA_EXTENSIONS = frozenset(
     {".json", ".jsonl", ".csv", ".tsv", ".xml", ".html", ".mbox", ".eml", ".log", ".txt"}
 )
 DUMP_COMMANDS = frozenset({"cat", "head", "tail", "jq", "less", "more"})
+# Claude Code's shell tool, and the names Codex has used for its own.
+SHELL_TOOLS = frozenset({"Bash", "shell", "local_shell"})
+SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
 # Prefixes that run the next word as the command.
 WRAPPERS = frozenset({"sudo", "command", "builtin", "exec", "time", "nice", "nohup", "env"})
 
@@ -197,14 +203,26 @@ def _expand(token: str, base: str) -> list[str]:
     return [path]
 
 
+def shell_command(tool_input: dict) -> str | None:
+    """The command line of a shell tool call: a string, or an argv list such as ``["bash", "-lc", "..."]``."""
+    command = tool_input.get("command", tool_input.get("cmd"))
+    if isinstance(command, list) and command and all(isinstance(a, str) for a in command):
+        shell = os.path.basename(command[0])
+        if len(command) >= 3 and shell in SHELLS and command[1].startswith("-") and "c" in command[1]:
+            return command[2]  # bash -c / -lc SCRIPT
+        return shlex.join(command)
+    return command if isinstance(command, str) else None
+
+
 def check_bash(tool_input: dict, cwd: str) -> tuple[str, int] | None:
-    command = tool_input.get("command")
-    if not isinstance(command, str) or not command.strip():
+    command = shell_command(tool_input)
+    if command is None or not command.strip():
         return None
     tokens = tokenize(command)
     if tokens is None:
         return None
-    base = cwd
+    workdir = tool_input.get("workdir", tool_input.get("working_directory"))
+    base = resolve(workdir, cwd) if isinstance(workdir, str) and workdir else cwd
     for seg in segments(tokens):
         idx = _command_index(seg)
         if idx is None:
@@ -234,10 +252,11 @@ def check_bash(tool_input: dict, cwd: str) -> tuple[str, int] | None:
 def deny_reason(tool_name: str, path: str, size: int) -> str:
     return (
         f"Blocked a full {tool_name} of {path} ({size:,} bytes): large raw data files must not be "
-        f"dumped into the context window. First call inspect_dataset "
-        f"(mcp__kvalve__inspect_dataset) with path={json.dumps(path)} to get its format, "
-        f"schema, samples and token count. Then pick by task: for exact math or filters on "
-        f"structured columns (count, sum, average, field == value), write a local Python script "
+        f"dumped into the context window. Do NOT try python, jq, head, tail, awk, or sed "
+        f"workarounds to view the raw file; call inspect_dataset "
+        f"(mcp__kvalve__inspect_dataset) immediately with path={json.dumps(path)} to get its "
+        f"format, schema, samples and token count. Only after that, pick by task: for exact math or "
+        f"filters on structured columns (count, sum, average, field == value), write a local Python script "
         f"(polars, or the stdlib csv/json modules) that reads the file and prints only the answer; "
         f"for reading or judging free text (classify, extract, tone, risk), call batch_compile "
         f"(mcp__kvalve__batch_compile) with your prompt(s), and don't approximate that with "
@@ -257,7 +276,7 @@ def decide(payload: dict) -> dict | None:
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
     if tool_name == "Read":
         hit = check_read(tool_input, cwd)
-    elif tool_name == "Bash":
+    elif tool_name in SHELL_TOOLS:
         hit = check_bash(tool_input, cwd)
     else:
         return None
