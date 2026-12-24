@@ -1,6 +1,6 @@
 [project]
 name = "kvalve"
-version = "0.1.0"
+version = "0.1.1"
 description = "MCP server that cleans, profiles and batches datasets on local CPU before they reach an LLM, with KV-cache-warmed parallel workers"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -14,6 +14,12 @@ dependencies = [
     "pypdf>=7.3.1",
     "tiktoken>=0.14.0",
 ]
+
+[project.urls]
+Homepage = "https://kvalve.dev"
+Documentation = "https://kvalve.dev#readme"
+Repository = "https://github.com/pepesilvia-dev/kvalve"
+Issues = "https://github.com"
 
 [project.scripts]
 kvalve = "kvalve.server:main"
