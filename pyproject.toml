@@ -19,7 +19,7 @@ dependencies = [
 Homepage = "https://kvalve.dev"
 Documentation = "https://kvalve.dev#readme"
 Repository = "https://github.com/pepesilvia-dev/kvalve"
-Issues = "https://github.com"
+Issues = "https://github.com/pepesilvia-dev/kvalve/issues"
 
 [project.scripts]
 kvalve = "kvalve.server:main"
