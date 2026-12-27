@@ -1,5 +1,7 @@
 # KValve
 
+[![PyPI version](https://img.shields.io/pypi/v/kvalve.svg)](https://pypi.org/project/kvalve/) [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://pypi.org/project/kvalve/) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 Coding agents that open a raw dataset burn their context window on markup, nulls and boilerplate, then pay to send the same bytes again on every follow-up call. KValve is a two-tool MCP server that cleans and profiles data on your local CPU, gives the agent a ~300-token summary instead of the file, and runs the heavy work as parallel single-turn workers behind one KV-cache warm-up request, so the shared prompt prefix is cached before the fan-out starts.
 
 - **`inspect_dataset(path)`**: a bounded peek at any file or directory: the full cleaned text when it is small, a fixed-size summary when it is not.
