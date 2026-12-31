@@ -323,3 +323,5 @@ CI runs the suite on Python 3.12 and 3.13. Design notes and invariants live in [
 ## License
 
 [Apache License 2.0](LICENSE).
+
+<!-- mcp-name: io.github.pepesilvia-dev/kvalve -->

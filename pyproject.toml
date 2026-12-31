@@ -1,6 +1,6 @@
 [project]
 name = "kvalve"
-version = "0.2.0"
+version = "0.2.1"
 description = "MCP server that cleans, profiles and batches datasets on local CPU before they reach an LLM, with KV-cache-warmed parallel workers"
 readme = "README.md"
 requires-python = ">=3.12"
